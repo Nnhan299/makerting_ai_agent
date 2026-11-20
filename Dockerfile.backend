@@ -1,0 +1,26 @@
+FROM python:3.11-slim
+
+# Cài đặt ffmpeg và các thư viện cần thiết cho hệ thống
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    build-essential \
+    curl \
+    libpq-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# Copy file requirements và cài đặt python dependencies
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir pgvector pypdf beautifulsoup4 edge-tts apscheduler imageio-ffmpeg
+
+# Copy mã nguồn dự án
+COPY . .
+
+# Tạo thư mục lưu trữ media
+RUN mkdir -p /app/media/generated_videos /app/media/uploaded_koc
+
+EXPOSE 8000
+
+CMD ["uvicorn", "api_server:app", "--host", "0.0.0.0", "--port", "8000"]

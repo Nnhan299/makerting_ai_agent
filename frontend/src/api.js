@@ -598,6 +598,81 @@ export async function clearCacheApi() {
   }
 }
 
+// ── v3 API Functions ─────────────────────────────────────────────────────────
 
+export async function fetchPublishedMetrics() {
+  try {
+    const res = await fetch(`${API_BASE}/published-metrics`);
+    return res.ok ? await res.json() : [];
+  } catch (err) { return []; }
+}
+
+export async function generatePostVideo(postId, scenes = [], baseText = null) {
+  try {
+    const res = await fetch(`${API_BASE}/posts/${postId}/generate-video`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      // Khớp GenerateVideoRequest (api_server.py): script_scenes + base_text
+      body: JSON.stringify({ script_scenes: scenes.length ? scenes : null, base_text: baseText })
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function auditKocVideo(formData) {
+  try {
+    const res = await fetch(`${API_BASE}/video/audit-koc`, {
+      method: 'POST',
+      body: formData
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function publishPostNow(postId) {
+  try {
+    const res = await fetch(`${API_BASE}/posts/${postId}/publish-now`, {
+      method: 'POST'
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function syncPostMetrics(postId) {
+  try {
+    const res = await fetch(`${API_BASE}/posts/${postId}/sync-metrics`, {
+      method: 'POST'
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function submitPostFeedback(postId, data) {
+  try {
+    const res = await fetch(`${API_BASE}/posts/${postId}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(data)
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function fetchBrandMemory(brandId = null) {
+  try {
+    const url = brandId
+      ? `${API_BASE}/brand-memory?brand_id=${brandId}`
+      : `${API_BASE}/brand-memory`;
+    const res = await fetch(url);
+    return res.ok ? await res.json() : [];
+  } catch (err) { return []; }
+}
+
+export async function fetchVideoAuditReport(reportId) {
+  try {
+    const res = await fetch(`${API_BASE}/video/audit-koc/${reportId}`);
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
 
 

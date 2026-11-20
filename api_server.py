@@ -1,3 +1,4 @@
+from __future__ import annotations
 """
 FastAPI Backend Server kết nối trực tiếp với PostgreSQL / SQLite thông qua database/crud.py.
 Đồng bộ thời gian thực giữa giao diện React (port 3000) và Streamlit (port 8501).
@@ -8,8 +9,10 @@ import sys
 import time
 from typing import Optional, List, Dict, Any
 from datetime import datetime
+from contextlib import asynccontextmanager
 from pydantic import BaseModel
-from fastapi import FastAPI, HTTPException, Query, Body
+from fastapi import FastAPI, HTTPException, Query, Body, File, UploadFile, Form, BackgroundTasks
+from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
 # Đảm bảo import được module database
@@ -20,11 +23,37 @@ import database.crud as crud
 from agents.dynamic_market_analyzer import analyze_swot, analyze_competitors, analyze_stp
 from utils.llm_client import LLMClient
 from agents.orchestrator import AgentOrchestrator
+from services.vector_memory import save_brand_memory, search_brand_memory, search_legal_rules
+from services.scheduler import publish_post_now, sync_post_metrics_now, start_scheduler, shutdown_scheduler
+from services.video.short_video_producer import produce_short_video, MEDIA_ROOT
+from services.video.koc_video_auditor import audit_koc_video, UPLOAD_KOC_DIR
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Seed dữ liệu mẫu PureGlow nếu DB trống (thay thế @app.on_event("startup") đã deprecated)
+    try:
+        seed_pureglow_if_needed()
+    except Exception as e:
+        print(f"[WARN] Seed startup: {e}")
+    # Khởi động tác vụ nền APScheduler
+    try:
+        start_scheduler()
+    except Exception as e:
+        print(f"[WARN] Scheduler startup: {e}")
+    yield
+    # Dọn dẹp và dừng scheduler khi tắt server
+    try:
+        shutdown_scheduler()
+    except Exception:
+        pass
+
 
 app = FastAPI(
     title="Aura Marketing AI Agent API",
-    description="REST API kết nối cơ sở dữ liệu PostgreSQL & SQLite cho hệ thống Marketing AI",
-    version="2.4.0"
+    description="REST API kết nối cơ sở dữ liệu PostgreSQL & SQLite cho hệ thống Marketing AI v3.0",
+    version="3.0.0",
+    lifespan=lifespan
 )
 
 # Cho phép CORS cho frontend Vite (port 3000)
@@ -35,6 +64,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Mount thư mục lưu media cho frontend truy cập trực tiếp video và ảnh
+os.makedirs("media", exist_ok=True)
+os.makedirs(UPLOAD_KOC_DIR, exist_ok=True)
+app.mount("/media", StaticFiles(directory="media"), name="media")
 
 
 # ============================================================
@@ -141,11 +175,6 @@ def seed_pureglow_if_needed():
         print(f"[API] Seed check exception: {e}")
 
 
-@app.on_event("startup")
-def on_startup():
-    seed_pureglow_if_needed()
-
-
 # ============================================================
 # === SCHEMAS CHO REQUEST / RESPONSE ===
 # ============================================================
@@ -175,6 +204,15 @@ class PostUpdateRequest(BaseModel):
     content: Optional[str] = None
     status: Optional[str] = None
     media_url: Optional[str] = None
+
+class PostFeedbackRequest(BaseModel):
+    feedback_note: Optional[str] = ""
+    edited_content: Optional[str] = None
+    is_approved: Optional[bool] = True
+
+class GenerateVideoRequest(BaseModel):
+    script_scenes: Optional[List[Dict[str, Any]]] = None
+    base_text: Optional[str] = None
 
 class BrandRuleCreateRequest(BaseModel):
     rule_name: str
@@ -421,18 +459,184 @@ def list_posts(campaign_id: Optional[int] = None):
 
 @app.patch("/api/posts/{post_id}")
 def update_post_endpoint(post_id: int, req: PostUpdateRequest):
-    """Cập nhật trạng thái hoặc nội dung bài viết trong DB."""
+    """Cập nhật trạng thái hoặc nội dung bài viết trong DB & tự động học hỏi vào Brand Memory khi sửa nội dung."""
     conn = get_connection()
     try:
+        p_before = crud.get_post_by_id(conn, post_id)
         if req.status:
             crud.update_post_status(conn, post_id, req.status)
         if req.title or req.content:
-            p = crud.get_post_by_id(conn, post_id)
-            if p:
-                new_title = req.title if req.title is not None else p.get("title", "")
-                new_content = req.content if req.content is not None else p.get("content", "")
+            if p_before:
+                new_title = req.title if req.title is not None else p_before.get("title", "")
+                new_content = req.content if req.content is not None else p_before.get("content", "")
                 crud.update_post_content(conn, post_id, new_title, new_content, req.media_url)
+
+                # Human-in-the-Loop: Tự động học nếu nội dung thay đổi đáng kể
+                old_cnt = (p_before.get("content") or "").strip()
+                if new_content and new_content.strip() != old_cnt and len(new_content.strip()) > 20:
+                    try:
+                        save_brand_memory(
+                            brand_id=str(p_before.get("campaign_id", "default")),
+                            memory_type="human_edit",
+                            improved_text=new_content,
+                            original_text=old_cnt,
+                            channel=p_before.get("channel", "Facebook"),
+                            feedback_note="Người dùng trực tiếp chỉnh sửa nội dung bài viết",
+                            performance_score=90.0
+                        )
+                    except Exception as e_mem:
+                        print(f"[WARN] Khong the luu brand memory: {e_mem}")
+
         return {"success": True, "message": f"Đã cập nhật bài viết #{post_id} trong DB."}
+    finally:
+        conn.close()
+
+
+@app.post("/api/posts/{post_id}/feedback")
+def submit_post_feedback_endpoint(post_id: int, req: PostFeedbackRequest):
+    """Gửi góp ý của người dùng cho bài viết và tự động lưu vào Brand Memory để dạy AI qua RAG."""
+    conn = get_connection()
+    try:
+        p = crud.get_post_by_id(conn, post_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài viết.")
+
+        improved_txt = req.edited_content or p.get("content", "")
+        if req.edited_content and req.edited_content != p.get("content"):
+            crud.update_post_content(conn, post_id, p.get("title", ""), req.edited_content, p.get("media_url"))
+
+        mem_id = save_brand_memory(
+            brand_id=str(p.get("campaign_id", "default")),
+            memory_type="human_edit",
+            improved_text=improved_txt,
+            original_text=p.get("content", ""),
+            channel=p.get("channel", "Facebook"),
+            feedback_note=req.feedback_note or ("Duyệt bài viết đạt chuẩn" if req.is_approved else "Cần cải thiện"),
+            performance_score=95.0 if req.is_approved else 50.0
+        )
+        return {
+            "success": True,
+            "post_id": post_id,
+            "memory_id": mem_id,
+            "message": "Đã ghi nhận phản hồi và đưa vào Bộ nhớ Thương hiệu (Brand Memory) thành công!"
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/posts/{post_id}/generate-video")
+def generate_post_video_endpoint(post_id: int, req: Optional[GenerateVideoRequest] = None):
+    """Tự động dựng video ngắn 9:16 (1080x1920) mp4 kèm giọng đọc AI và phụ đề cho bài viết."""
+    conn = get_connection()
+    try:
+        p = crud.get_post_by_id(conn, post_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài viết.")
+
+        scenes = req.script_scenes if req else None
+        base_txt = (req.base_text if req and req.base_text else None) or p.get("content", "")
+
+        video_res = produce_short_video(post_id=post_id, script_scenes=scenes, base_text=base_txt)
+
+        # Cập nhật media_url của bài viết trỏ đến video vừa tạo
+        crud.update_post_content(
+            conn, post_id, p.get("title", ""), p.get("content", ""), video_res["video_url"]
+        )
+        return video_res
+    finally:
+        conn.close()
+
+
+@app.post("/api/video/audit-koc")
+async def audit_koc_video_endpoint(
+    video: UploadFile = File(...),
+    campaign_id: int = Form(1)
+):
+    """Kiểm duyệt video KOC theo mốc giây: bóc băng, quét vi phạm pháp luật và gợi ý thu âm lại."""
+    dest_path = os.path.join(UPLOAD_KOC_DIR, f"{int(time.time())}_{video.filename}")
+    with open(dest_path, "wb") as buffer:
+        content = await video.read()
+        buffer.write(content)
+
+    report = audit_koc_video(video_path=dest_path, campaign_id=campaign_id)
+    return report
+
+
+@app.post("/api/posts/{post_id}/publish-now")
+def publish_post_now_endpoint(post_id: int):
+    """Xuất bản ngay lập tức bài viết lên Facebook Page/Reels hoặc YouTube Shorts."""
+    res = publish_post_now(post_id)
+    return res
+
+
+@app.post("/api/posts/{post_id}/sync-metrics")
+def sync_post_metrics_endpoint(post_id: int):
+    """Đồng bộ chỉ số tương tác thật và tự động đưa vào Brand Memory nếu đạt tier high."""
+    res = sync_post_metrics_now(post_id)
+    return res
+
+
+@app.get("/api/published-metrics")
+def get_published_metrics_endpoint():
+    """Lấy danh sách các bài đăng đã xuất bản kèm chỉ số tương tác thật."""
+    conn = get_connection()
+    is_pg = get_db_type(conn) == "postgres"
+    cursor = conn.cursor()
+    try:
+        cursor.execute(
+            """SELECT m.id, m.post_id, m.platform, m.external_post_id, m.post_url, m.status,
+                      m.likes, m.comments, m.shares, m.views, m.performance_tier, m.published_at, m.last_synced_at,
+                      p.title, p.channel, p.campaign_id
+               FROM published_posts_metrics m
+               LEFT JOIN campaign_posts p ON m.post_id = p.id
+               ORDER BY m.id DESC LIMIT 50"""
+        )
+        rows = cursor.fetchall()
+        results = []
+        for r in rows:
+            if isinstance(r, dict):
+                results.append(r)
+            else:
+                results.append({
+                    "id": r[0], "post_id": r[1], "platform": r[2], "external_post_id": r[3],
+                    "post_url": r[4], "status": r[5], "likes": r[6], "comments": r[7],
+                    "shares": r[8], "views": r[9], "performance_tier": r[10],
+                    "published_at": str(r[11]), "last_synced_at": str(r[12]),
+                    "title": r[13], "channel": r[14], "campaign_id": r[15]
+                })
+        return results
+    finally:
+        conn.close()
+
+
+@app.get("/api/brand-memory")
+def get_brand_memory_endpoint(brand_id: str = "default", top_k: int = 20):
+    """Lấy danh sách các bài học Brand Memory đã lưu để kiểm tra."""
+    conn = get_connection()
+    is_pg = get_db_type(conn) == "postgres"
+    cursor = conn.cursor()
+    try:
+        param_ph = "%s" if is_pg else "?"
+        cursor.execute(
+            f"""SELECT id, brand_id, memory_type, channel, original_text, improved_text,
+                      feedback_note, performance_score, created_at
+               FROM brand_memory_embeddings
+               WHERE (brand_id = {param_ph} OR brand_id = 'default')
+               ORDER BY id DESC LIMIT {top_k}""",
+            (brand_id,)
+        )
+        rows = cursor.fetchall()
+        results = []
+        for r in rows:
+            if isinstance(r, dict):
+                results.append(r)
+            else:
+                results.append({
+                    "id": r[0], "brand_id": r[1], "memory_type": r[2], "channel": r[3],
+                    "original_text": r[4], "improved_text": r[5], "feedback_note": r[6],
+                    "performance_score": r[7], "created_at": str(r[8])
+                })
+        return results
     finally:
         conn.close()
 
@@ -634,6 +838,17 @@ class ClaimApproveRequest(BaseModel):
 
 class RunPipelineRequest(BaseModel):
     brand_rule_id: Optional[int] = 1
+    num_posts: Optional[int] = 5
+    run_async: Optional[bool] = False
+
+class PostFeedbackRequest(BaseModel):
+    feedback_note: Optional[str] = ""
+    edited_content: Optional[str] = None
+    is_approved: Optional[bool] = True
+
+class GenerateVideoRequest(BaseModel):
+    script_scenes: Optional[List[Dict[str, Any]]] = None
+    base_text: Optional[str] = None
 
 class ApiKeysConfigRequest(BaseModel):
     gemini_api_key: Optional[str] = None
@@ -1131,8 +1346,16 @@ def approve_claim_endpoint(claim_id: int, req: ClaimApproveRequest):
 # --- AI PIPELINE ORCHESTRATION ---
 
 @app.post("/api/campaigns/{campaign_id}/run-pipeline")
-def run_campaign_pipeline_endpoint(campaign_id: int, req: Optional[RunPipelineRequest] = None):
-    """Chạy toàn bộ quy trình AI 3 Agent: Market Intelligence -> Copywriter -> Brand Auditor."""
+def run_campaign_pipeline_endpoint(
+    campaign_id: int,
+    req: Optional[RunPipelineRequest] = None,
+    background_tasks: BackgroundTasks = BackgroundTasks()
+):
+    """
+    Chạy toàn bộ quy trình AI Multi-Agent v3.0:
+    Agent 1 (Market Intelligence) -> Agent 2 (Per-Post Copywriter) <-> Agent 3 (Reflection Loop).
+    Hỗ trợ cả chế độ đồng bộ và chạy nền bất đồng bộ (BackgroundTasks).
+    """
     conn = get_connection()
     try:
         camp = crud.get_campaign_by_id(conn, campaign_id)
@@ -1140,26 +1363,92 @@ def run_campaign_pipeline_endpoint(campaign_id: int, req: Optional[RunPipelineRe
             raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch.")
 
         brand_rule_id = (req.brand_rule_id if req else 1) or 1
+        num_posts = (req.num_posts if req and req.num_posts else 5)
+        run_async = (req.run_async if req else False)
+
         rules = crud.get_all_brand_rules(conn)
         if rules and not any(r["id"] == brand_rule_id for r in rules):
             brand_rule_id = rules[0]["id"]
 
+        # Tạo bản ghi ai_job để theo dõi tiến trình
+        job_id = crud.create_ai_job(
+            conn,
+            agent="content_synthesizer",
+            campaign_id=campaign_id,
+            input_data={"brand_rule_id": brand_rule_id, "num_posts": num_posts}
+        )
+
+        def _execute_pipeline_task(j_id: int):
+            t_conn = get_connection()
+            try:
+                llm = LLMClient()
+                orch = AgentOrchestrator(llm, t_conn)
+                res = orch.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts)
+                crud.update_ai_job(
+                    t_conn, j_id, "succeeded",
+                    output={
+                        "overall_score": res.get("overall_score", 95),
+                        "overall_quality_score": res.get("overall_quality_score", 85),
+                        "total_posts": res.get("total_posts", 0),
+                        "summary": res.get("audit_report", {}).get("summary", ""),
+                        "logs": res.get("logs", [])
+                    }
+                )
+            except Exception as ex:
+                crud.update_ai_job(t_conn, j_id, "failed", error=str(ex))
+            finally:
+                t_conn.close()
+
+        if run_async and background_tasks:
+            background_tasks.add_task(_execute_pipeline_task, job_id)
+            return {
+                "success": True,
+                "job_id": job_id,
+                "status": "processing",
+                "campaign_id": campaign_id,
+                "message": "Pipeline AI đã được khởi chạy trong nền. Truy vấn GET /api/ai-jobs để kiểm tra tiến độ."
+            }
+
+        # Chạy đồng bộ (đảm bảo tương thích ngược 100% với test suite hiện có)
         llm_client = LLMClient()
         orchestrator = AgentOrchestrator(llm_client, conn)
-        result = orchestrator.run_pipeline(campaign_id, brand_rule_id)
+        result = orchestrator.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts)
 
         created_posts = crud.get_posts_by_campaign(conn, campaign_id)
-        overall_score = result.get("checkpoint", {}).get("agent3_output", {}).get("overall_score", 95)
-        insights = result.get("checkpoint", {}).get("agent1_output", {})
+        overall_score = result.get("overall_score", 95)
+        insights = result.get("insights", {})
+
+        crud.update_ai_job(
+            conn, job_id, "succeeded",
+            output={
+                "overall_score": overall_score,
+                "overall_quality_score": result.get("overall_quality_score", 85),
+                "total_posts": len(created_posts),
+                "logs": orchestrator.logs
+            }
+        )
 
         return {
             "success": True,
+            "job_id": job_id,
             "campaign_id": campaign_id,
             "posts_count": len(created_posts),
             "overall_score": overall_score,
+            "overall_quality_score": result.get("overall_quality_score", 85),
             "logs": orchestrator.logs,
             "insights": insights,
-            "posts": created_posts
+            "posts": created_posts,
+            "audit_report": result.get("audit_report", {}),
+            # v3: Lịch sử Reflection Loop từng bài (Vòng 1→3) để frontend hiển thị timeline
+            "reflection_timeline": [
+                {
+                    "post_index": idx + 1,
+                    "title": p.get("title", ""),
+                    "channel": p.get("channel", ""),
+                    "iterations": p.get("iteration_logs", []),
+                }
+                for idx, p in enumerate(result.get("posts", []))
+            ],
         }
     except HTTPException:
         raise

@@ -21,6 +21,7 @@ import CalendarReview from './pages/CalendarReview';
 import AdminPortal from './pages/AdminPortal';
 import MarketAnalysis from './pages/MarketAnalysis';
 import PerformanceControl from './pages/PerformanceControl';
+import VideoStudio from './pages/VideoStudio';
 
 import { 
   fetchHealth, 
@@ -429,6 +430,7 @@ export default function App() {
             { id: 'Brand Rules', label: 'Quy tắc' },
             { id: 'Calendar & Review', label: 'Lịch đăng' },
             { id: 'Performance & Control', label: 'Hiệu suất' },
+            { id: 'Video Studio', label: '🎬 Video' },
             { id: 'Admin & System', label: 'Quản trị' }
           ].map((tab) => {
             const isActive = activeNav === tab.id;
@@ -594,6 +596,10 @@ export default function App() {
           <PerformanceControl campaigns={campaigns} />
         )}
 
+        {activeNav === 'Video Studio' && (
+          <VideoStudio currentCampaign={currentCampaign} posts={posts} />
+        )}
+
         {activeNav === 'Admin & System' && (
           <AdminPortal 
             currentUser={currentUser}
@@ -608,7 +614,7 @@ export default function App() {
       {/* ============================================================ */}
       <footer className="bg-white border-t border-slate-200/80 px-5 py-2.5 flex items-center justify-between text-xs text-slate-500">
         <div className="flex items-center gap-2 font-mono text-[11px]">
-          <span>Aura Marketing Engine v2.4</span>
+          <span>Aura Marketing Engine v3.0</span>
           <span>•</span>
           <span className="text-emerald-600 font-bold">System Operational</span>
           <span>•</span>

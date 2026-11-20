@@ -46,3 +46,11 @@ figma_exports/
 
 
 
+
+# AuraAI v3 — media sinh ra lúc chạy (giữ lại video mẫu 999.mp4 cho test)
+media/temp/
+media/uploads/
+media/*.mp3
+media/generated_videos/*.mp4
+!media/generated_videos/999.mp4
+frontend/dist/

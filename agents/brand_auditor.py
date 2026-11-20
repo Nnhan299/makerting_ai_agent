@@ -1,11 +1,34 @@
 """
-Agent 3: Brand Compliance Auditor Agent.
-Kiểm duyệt danh sách bài viết từ Agent 2 theo Bộ quy tắc thương hiệu (Brand Rules) từ DB.
+Agent 3: Hybrid Compliance & Content Quality Critic (AuraAI v3.0).
+Bộ đánh giá 3 lớp kết hợp (3-Layer Hybrid Evaluation):
+1. Lớp 1 (Rule-based Regex): Quét nhanh các từ cấm tuyệt đối từ `brand_rules.forbidden_words` kèm bộ lọc phát hiện câu phủ định.
+2. Lớp 2 (Legal RAG): Truy xuất điều khoản Luật Quảng cáo VN & Policy Meta/TikTok liên quan nhất từ `services/vector_memory.py`.
+3. Lớp 3 (LLM Contextual Judge): Đánh giá ngữ cảnh sâu, chấm 2 điểm độc lập:
+   - `compliance_score` (0-100) kèm trích dẫn `article_code` và `suggested_fix`.
+   - `quality_score` (0-100) chấm độ cuốn hút của Hook, tính chân thực, mức độ bám sát thông số và bài trừ văn mẫu AI.
 """
 
-from typing import Dict, Any, Tuple
+import re
+import json
+import logging
+from typing import Dict, Any, Tuple, List, Optional
+
 from agents.base_agent import BaseAgent
 from utils.json_parser import validate_agent3_output
+from services.vector_memory import search_legal_rules
+
+logger = logging.getLogger("BrandComplianceAuditorAgent")
+
+NEGATION_PATTERNS = [
+    r"không\s+phải\s+l[àa]",
+    r"chưa\s+phải\s+l[àa]",
+    r"không\s+hề",
+    r"không\s+dám\s+nhận",
+    r"không\s+thể\s+thay\s+thế",
+    r"không\s+có\s+tác\s+dụng\s+thay\s+thế",
+    # Phủ định đứng ngay trước từ cấm: "không cam kết 100%", "chưa dám nói tốt nhất"
+    r"(?<!\w)(?:không|chưa|chẳng|đâu\s+phải)(?:\s+(?:dám|hề|phải))?\s*$",
+]
 
 
 class BrandComplianceAuditorAgent(BaseAgent):
@@ -16,6 +39,136 @@ class BrandComplianceAuditorAgent(BaseAgent):
             system_prompt_path="prompts/agent3_system.txt"
         )
 
+    def _layer1_regex_scan(self, text: str, forbidden_str: Any) -> List[Dict[str, Any]]:
+        """
+        Lớp 1: Quét regex từ cấm có nhận thức ngữ cảnh phủ định sơ bộ.
+        """
+        if not forbidden_str or not text:
+            return []
+
+        # Tách danh sách từ cấm (hỗ trợ cả chuỗi hoặc list)
+        if isinstance(forbidden_str, list):
+            forbidden_list = [str(w).strip() for w in forbidden_str if str(w).strip()]
+        else:
+            raw_words = re.split(r"[,;\n]+", str(forbidden_str or ""))
+            forbidden_list = [w.strip() for w in raw_words if w.strip()]
+
+        violations = []
+        for word in forbidden_list:
+            # Tìm kiếm không phân biệt hoa thường theo ranh giới từ.
+            # Dùng lookaround thay cho \b vì \b không khớp khi từ cấm kết thúc bằng ký tự
+            # không phải chữ (vd: "cam kết 100%" → sau '%' không có ranh giới \b).
+            pattern = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
+            for match in pattern.finditer(text):
+                start = max(0, match.start() - 30)
+                end = min(len(text), match.end() + 30)
+                surrounding = text[start:end]
+
+                # Kiểm tra xem có nằm ngay sau câu phủ định không
+                is_negated = any(re.search(neg, text[start:match.start()], re.IGNORECASE) for neg in NEGATION_PATTERNS)
+                if not is_negated:
+                    violations.append({
+                        "layer": "Layer 1: Rule-based Regex",
+                        "article_code": "Nội quy Thương hiệu",
+                        "violation_type": f"Chứa từ cấm: '{word}'",
+                        "offending_text": word,
+                        "suggested_fix": f"Thay thế hoặc loại bỏ từ '{word}' bằng cách diễn đạt khách quan.",
+                        "surrounding_context": surrounding.strip()
+                    })
+        return violations
+
+    def audit_single_post(
+        self,
+        post: Dict[str, Any],
+        brand_rules: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        """
+        Kiểm duyệt 1 bài viết qua đầy đủ 3 Lớp kết hợp.
+        """
+        title = post.get("title", "")
+        content = post.get("content", "")
+        full_text = f"{title}\n{content}"
+
+        # === LỚP 1: RULE-BASED REGEX ===
+        forbidden_words = brand_rules.get("forbidden_words", "")
+        l1_violations = self._layer1_regex_scan(full_text, forbidden_words)
+
+        # === LỚP 2: LEGAL RAG TRUY XUẤT ĐIỀU KHOẢN LUẬT LIÊN QUAN ===
+        relevant_rules = []
+        try:
+            relevant_rules = search_legal_rules(full_text[:500], top_k=3)
+        except Exception as e_rag:
+            logger.debug(f"Không thể truy xuất Legal RAG: {e_rag}")
+
+        rules_context = ""
+        if relevant_rules:
+            rules_context = "\n=== CÁC ĐIỀU KHOẢN PHÁP LUẬT VÀ POLICY NỀN TẢNG THAM CHIẾU LIÊN QUAN ===\n"
+            for r in relevant_rules:
+                rules_context += f"[{r.get('article_code')}] {r.get('source_name')} ({r.get('category')}): {r.get('content')}\n"
+
+        # === LỚP 3: LLM CONTEXTUAL JUDGE ===
+        prompt = (
+            "Bạn là Chuyên gia Thẩm định Pháp lý & Chất lượng Nội dung Marketing (Senior Compliance & Content Critic).\n"
+            "Hãy thẩm định bài viết sau qua 3 lớp chuyên sâu:\n\n"
+            f"=== BÀI VIẾT CẦN KIỂM DUYỆT ===\n"
+            f"Kênh: {post.get('channel', 'Facebook')} | Giai đoạn: {post.get('stage', 'Launch')}\n"
+            f"Tiêu đề: {title}\n"
+            f"Nội dung:\n{content}\n\n"
+            f"=== BỘ QUY TẮC THƯƠNG HIỆU ===\n"
+            f"- Từ cấm kỵ: {forbidden_words}\n"
+            f"- Từ bắt buộc có: {brand_rules.get('mandatory_keywords')}\n"
+            f"- Tone giọng: {brand_rules.get('tone_of_voice')}\n"
+            f"{rules_context}\n"
+            f"=== KẾT QUẢ QUÉT SƠ BỘ LAYER 1 (REGEX) ===\n"
+            f"{json.dumps(l1_violations, ensure_ascii=False) if l1_violations else 'Không phát hiện từ cấm trực diện'}\n\n"
+            "HƯỚNG DẪN ĐÁNH GIÁ NGỮ CẢNH:\n"
+            "1. Phân biệt rõ câu phủ định: ví dụ 'Sản phẩm này không phải là thần dược' là HỢP LỆ, KHÔNG được bắt lỗi vi phạm từ 'thần dược'.\n"
+            "2. Phát hiện các vi phạm ẩn ý: cam kết phi thực tế, nói xấu đối thủ, thiếu khuyến cáo bắt buộc đối với ngành hàng có điều kiện.\n"
+            "3. Chấm 2 ĐIỂM ĐỘC LẬP (0 - 100):\n"
+            "   - `compliance_score`: Điểm tuân thủ pháp luật và brand rules (Trừ điểm nếu có từ cấm, nói quá sự thật, vi phạm điều khoản luật).\n"
+            "   - `quality_score`: Điểm chất lượng bài viết (Chấm độ cuốn hút của Hook, tính chân thực, mức độ bám sát sản phẩm, bài trừ văn mẫu AI sáo rỗng).\n\n"
+            "BẮT BUỘC TRẢ VỀ JSON THEO ĐỊNH DẠNG:\n"
+            "{\n"
+            '  "compliance_score": 95.0,\n'
+            '  "quality_score": 88.0,\n'
+            '  "violations": [\n'
+            '    {\n'
+            '      "article_code": "Điều 8 Khoản 11 Luật Quảng cáo",\n'
+            '      "violation_type": "Dùng từ so sánh nhất",\n'
+            '      "offending_text": "tốt nhất hiện nay",\n'
+            '      "suggested_fix": "sửa thành chất lượng cao hoặc thuộc top phân khúc"\n'
+            '    }\n'
+            '  ],\n'
+            '  "suggestions": "Góp ý tổng quan để nâng cao chất lượng bài viết"\n'
+            "}"
+        )
+
+        try:
+            resp = self.llm_client.generate(prompt=prompt, system_instruction=self.system_prompt)
+            if isinstance(resp, dict):
+                comp = float(resp.get("compliance_score", 100))
+                qual = float(resp.get("quality_score", 85))
+                violations = resp.get("violations", [])
+                suggestions = resp.get("suggestions", "")
+                return {
+                    "compliance_score": max(0.0, min(100.0, comp)),
+                    "quality_score": max(0.0, min(100.0, qual)),
+                    "violations": violations,
+                    "suggestions": suggestions
+                }
+        except Exception as e:
+            logger.warning(f"Lỗi khi gọi LLM Contextual Judge: {e}")
+
+        # Fallback tính điểm dựa trên Layer 1
+        comp_score = 100.0 - (len(l1_violations) * 25.0)
+        comp_score = max(20.0, comp_score)
+        return {
+            "compliance_score": comp_score,
+            "quality_score": 85.0,
+            "violations": l1_violations,
+            "suggestions": "Cần rà soát và loại bỏ các từ ngữ tuyệt đối hóa." if l1_violations else "Bài viết đạt tiêu chuẩn tuân thủ."
+        }
+
     def build_user_prompt(self, input_data: Dict[str, Any]) -> str:
         posts = input_data.get("posts", [])
         brand_rules = input_data.get("brand_rules", {})
@@ -23,23 +176,55 @@ class BrandComplianceAuditorAgent(BaseAgent):
         posts_text = ""
         for idx, post in enumerate(posts):
             posts_text += f"\n--- BÀI {idx + 1} ---\n"
-            posts_text += f"Giai đoạn: {post.get('stage')}\n"
             posts_text += f"Kênh: {post.get('channel')}\n"
             posts_text += f"Tiêu đề: {post.get('title')}\n"
             posts_text += f"Nội dung: {post.get('content')}\n"
 
         return (
             "Hãy kiểm duyệt danh sách bài viết sau theo Bộ quy tắc thương hiệu và Quy định Luật Quảng cáo:\n\n"
-            "=== BỘ QUY TẮC THƯƠNG HIỆU ===\n"
-            f"- Tên quy tắc: {brand_rules.get('rule_name')}\n"
-            f"- Từ cấm xuất hiện: {brand_rules.get('forbidden_words')}\n"
-            f"- Từ khóa bắt buộc có: {brand_rules.get('mandatory_keywords')}\n"
-            f"- Tone giọng chuẩn: {brand_rules.get('tone_of_voice')}\n\n"
-            "=== DANH SÁCH BÀI VIẾT CẦN KIỂM DUYỆT ==="
-            f"{posts_text}\n\n"
-            "Hãy kiểm tra từng bài tỉ mỉ, chấm điểm compliance_score từ 0-100, liệt kê vi phạm và gợi ý sửa. "
-            "BẮT BUỘC trả về kết quả theo đúng định dạng JSON."
+            f"=== BỘ QUY TẮC THƯƠNG HIỆU ===\n"
+            f"- Từ cấm: {brand_rules.get('forbidden_words')}\n"
+            f"- Từ bắt buộc: {brand_rules.get('mandatory_keywords')}\n"
+            f"- Tone giọng: {brand_rules.get('tone_of_voice')}\n\n"
+            f"=== DANH SÁCH BÀI VIẾT ===\n{posts_text}\n\n"
+            "BẮT BUỘC trả về JSON gồm overall_score, total_violations, summary, audited_posts."
         )
+
+    def execute(self, input_data: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        Thực thi kiểm duyệt toàn bộ danh sách bài viết bằng kiến trúc 3 Lớp kết hợp.
+        """
+        posts = input_data.get("posts", [])
+        brand_rules = input_data.get("brand_rules", {})
+
+        self.log(f"Bắt đầu quy trình kiểm duyệt 3 lớp kết hợp cho {len(posts)} bài viết...")
+        audited_posts = []
+        total_violations_count = 0
+
+        for idx, post in enumerate(posts):
+            self.log(f"Đang thẩm định bài {idx + 1}/{len(posts)} - Kênh: {post.get('channel')}")
+            audit_res = self.audit_single_post(post, brand_rules)
+            audited_posts.append(audit_res)
+            total_violations_count += len(audit_res.get("violations", []))
+
+        # Tính điểm trung bình tổng thể
+        avg_compliance = sum(p.get("compliance_score", 100) for p in audited_posts) / max(len(audited_posts), 1)
+        avg_quality = sum(p.get("quality_score", 85) for p in audited_posts) / max(len(audited_posts), 1)
+
+        output = {
+            "overall_score": round(avg_compliance, 1),
+            "overall_compliance_score": round(avg_compliance, 1),
+            "overall_quality_score": round(avg_quality, 1),
+            "total_violations": total_violations_count,
+            "summary": f"Đã hoàn thành kiểm duyệt {len(posts)} bài viết. Điểm tuân thủ trung bình: {avg_compliance:.1f}/100, Điểm chất lượng: {avg_quality:.1f}/100.",
+            "audited_posts": audited_posts
+        }
+
+        valid, err = self.validate_output(output)
+        if not valid:
+            self.log(f"Cảnh báo validate output Agent 3: {err}")
+
+        return output
 
     def validate_output(self, output: Dict[str, Any]) -> Tuple[bool, str]:
         return validate_agent3_output(output)
