@@ -25,7 +25,7 @@ import {
   Users
 } from 'lucide-react';
 
-import { updatePostApi, runCampaignPipelineApi, fetchPosts } from '../api';
+import { updatePostApi, runCampaignPipelineApi, fetchPosts, submitPostFeedback, publishPostNow } from '../api';
 
 // ── Local 3-layer compliance check (no API call needed for demo) ──
 function runLocalComplianceCheck(content, postKind, disclosureLabel) {
@@ -100,6 +100,14 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
   const [postKind, setPostKind] = useState('organic');
   const [disclosureLabel, setDisclosureLabel] = useState('');
 
+  // ── v3: Closed-loop state ──
+  const [activePostId, setActivePostId] = useState(null);          // id bài thật trong DB (không hardcode)
+  const [reflectionTimeline, setReflectionTimeline] = useState([]); // lịch sử Vòng 1→3 từ API
+  const [pipelineScores, setPipelineScores] = useState(null);       // điểm tổng thật từ API
+  const [isSavingFeedback, setIsSavingFeedback] = useState(false);
+  const [isPublishingNow, setIsPublishingNow] = useState(false);
+  const [actionMsg, setActionMsg] = useState(null);                 // { type: 'ok'|'err', text, url? }
+
   // Editable post content state
   const [postContent, setPostContent] = useState({
     title: 'Giải Pháp Phục Hồi Làn Da Nhạy Cảm 2026',
@@ -116,7 +124,7 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
     const nextFix = !hasAppliedFix;
     setHasAppliedFix(nextFix);
     try {
-      await updatePostApi(74, {
+      if (activePostId) await updatePostApi(activePostId, {
         compliance_score: nextFix ? 98 : 88,
         content: nextFix
           ? `${postContent.hook}\n${postContent.body} ${postContent.safePart} ${postContent.tail}\n${postContent.hashtags.join(' ')}`
@@ -130,7 +138,7 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
   const handleSaveEdit = async () => {
     setShowEditModal(false);
     try {
-      await updatePostApi(74, {
+      if (activePostId) await updatePostApi(activePostId, {
         content: `${postContent.hook}\n${postContent.body}\n${postContent.hashtags.join(' ')}`
       });
     } catch (e) {
@@ -138,33 +146,45 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
     }
   };
 
-  // Run Agent Suite Real Pipeline via Backend API
+  // Run Agent Suite Real Pipeline via Backend API (v3: 4 bước + Reflection Loop)
   const handleRunPipeline = async () => {
     setIsRunningPipeline(true);
     setPipelineStep(1);
+    setActionMsg(null);
     try {
       setPipelineStep(2);
       const campId = currentCampaign?.id || 1;
       const res = await runCampaignPipelineApi(campId);
       setPipelineStep(3);
-      if (res && res.status === 'completed') {
+      if (res && (res.success || res.status === 'completed')) {
+        setReflectionTimeline(Array.isArray(res.reflection_timeline) ? res.reflection_timeline : []);
+        setPipelineScores({
+          compliance: res.overall_score ?? null,
+          quality: res.overall_quality_score ?? null,
+          posts: res.posts_count ?? null
+        });
+        setPipelineStep(4);
         const posts = await fetchPosts(campId);
         if (posts && posts.length > 0) {
           const firstPost = posts[0];
+          setActivePostId(firstPost.id);
           const lines = (firstPost.content || '').split('\n').filter(Boolean);
           setPostContent({
-            title: firstPost.title || 'Bài viết tối ưu từ Agent 02',
-            hook: lines[0] || 'Thông điệp tối ưu chuyển đổi từ AI',
-            body: lines.slice(1, -1).join(' ') || (firstPost.content || ''),
+            title: firstPost.title || '',
+            hook: lines[0] || '',
+            body: lines.slice(1).join(' ') || (firstPost.content || ''),
             forbiddenPart: '',
             safePart: '',
             tail: '',
-            hashtags: ['#MarketingAI', '#Campaign2026', '#Flagship']
+            hashtags: Array.isArray(firstPost.hashtags) ? firstPost.hashtags : []
           });
         }
+      } else {
+        setActionMsg({ type: 'err', text: 'Pipeline không trả về kết quả hợp lệ. Kiểm tra backend.' });
       }
     } catch (err) {
       console.warn('Pipeline run error:', err);
+      setActionMsg({ type: 'err', text: `Lỗi pipeline: ${err.message}` });
     } finally {
       setTimeout(() => {
         setIsRunningPipeline(false);
@@ -175,8 +195,151 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
     }
   };
 
+  const currentPostText = () =>
+    [postContent.hook, postContent.body, postContent.tail, (postContent.hashtags || []).join(' ')]
+      .filter(Boolean).join('\n');
+
+  // Human-in-the-Loop: lưu bản chỉnh sửa vào Brand Memory để Agent 2 học (Few-shot RAG)
+  const handleTeachAI = async () => {
+    if (!activePostId) {
+      setActionMsg({ type: 'err', text: 'Chưa có bài viết thật trong DB — hãy chạy Pipeline trước.' });
+      return;
+    }
+    setIsSavingFeedback(true);
+    const res = await submitPostFeedback(activePostId, {
+      edited_content: currentPostText(),
+      feedback_note: 'Chỉnh sửa thủ công từ AI Studio',
+      is_approved: true
+    });
+    setIsSavingFeedback(false);
+    setActionMsg(res?.success
+      ? { type: 'ok', text: `Đã lưu vào Brand Memory (memory #${res.memory_id}). Agent 2 sẽ học từ bản này.` }
+      : { type: 'err', text: 'Không lưu được phản hồi. Kiểm tra backend.' });
+  };
+
+  // Đăng ngay lên Facebook / YouTube (simulated nếu chưa cấu hình token)
+  const handlePublishNow = async () => {
+    if (!activePostId) {
+      setActionMsg({ type: 'err', text: 'Chưa có bài viết thật trong DB — hãy chạy Pipeline trước.' });
+      return;
+    }
+    setIsPublishingNow(true);
+    const res = await publishPostNow(activePostId);
+    setIsPublishingNow(false);
+    if (res && !res.error) {
+      setActionMsg({
+        type: 'ok',
+        text: `Trạng thái: ${res.status || 'published'}${res.platform ? ` • ${res.platform}` : ''}${res.simulated ? ' (mô phỏng — chưa cấu hình token)' : ''}`,
+        url: res.post_url
+      });
+    } else {
+      setActionMsg({ type: 'err', text: res?.error || 'Đăng bài thất bại.' });
+    }
+  };
+
   return (
     <div className="space-y-4">
+      {/* ============================================================ */}
+      {/* v3: CLOSED-LOOP ACTION BAR + REFLECTION LOOP TIMELINE        */}
+      {/* ============================================================ */}
+      <div className="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-2xs space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 text-xs">
+            <span className="font-bold text-slate-900">Closed-Loop v3</span>
+            <span className="text-slate-400 font-mono">
+              {activePostId ? `Bài #${activePostId}` : 'Chưa có bài thật — chạy Pipeline để tạo'}
+            </span>
+            {pipelineScores && (
+              <>
+                <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 font-mono font-bold">
+                  Tuân thủ {pipelineScores.compliance ?? '—'}
+                </span>
+                <span className="px-2 py-0.5 rounded-md bg-indigo-50 border border-indigo-200 text-indigo-700 font-mono font-bold">
+                  Chất lượng {pipelineScores.quality ?? '—'}
+                </span>
+                {pipelineScores.posts != null && (
+                  <span className="text-slate-500 font-mono">{pipelineScores.posts} bài</span>
+                )}
+              </>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={handleTeachAI}
+              disabled={isSavingFeedback || !activePostId}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-500 hover:bg-amber-600 text-white transition disabled:opacity-50"
+              title="Lưu bản chỉnh sửa vào Brand Memory để Agent 2 học (Few-shot RAG)"
+            >
+              {isSavingFeedback ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
+              Lưu chỉnh sửa &amp; Dạy AI
+            </button>
+            <button
+              onClick={handlePublishNow}
+              disabled={isPublishingNow || !activePostId}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white transition disabled:opacity-50"
+            >
+              {isPublishingNow ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+              Đăng ngay lên Facebook / YouTube
+            </button>
+          </div>
+        </div>
+
+        {actionMsg && (
+          <div className={`text-xs px-3 py-2 rounded-lg border flex items-center gap-2 ${
+            actionMsg.type === 'ok'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+              : 'bg-red-50 border-red-200 text-red-700'
+          }`}>
+            {actionMsg.type === 'ok' ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
+            <span>{actionMsg.text}</span>
+            {actionMsg.url && (
+              <a href={actionMsg.url} target="_blank" rel="noreferrer" className="underline font-bold ml-1">Xem bài đăng →</a>
+            )}
+          </div>
+        )}
+
+        {reflectionTimeline.length > 0 && (
+          <div className="pt-2 border-t border-slate-100 space-y-2">
+            <div className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+              <RotateCcw className="w-3.5 h-3.5 text-indigo-600" />
+              Reflection Loop — Agent 2 ↔ Agent 3 (tối đa 3 vòng / bài)
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+              {reflectionTimeline.map((p) => (
+                <div key={p.post_index} className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-1.5">
+                  <div className="text-[11px] font-bold text-slate-800 truncate" title={p.title}>
+                    Bài {p.post_index}{p.channel ? ` • ${p.channel}` : ''} — {p.title || '(không tiêu đề)'}
+                  </div>
+                  <div className="space-y-1">
+                    {(p.iterations || []).map((it) => {
+                      const pass = it.compliance_score >= 90 && it.quality_score >= 80;
+                      return (
+                        <div key={it.round} className={`rounded-lg border px-2 py-1 text-[11px] ${pass ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50 border-amber-200'}`}>
+                          <div className="flex items-center justify-between font-mono">
+                            <span className="font-bold text-slate-700">Vòng {it.round}</span>
+                            <span>
+                              <span className="text-emerald-700">TT {Number(it.compliance_score).toFixed(0)}</span>
+                              {' · '}
+                              <span className="text-indigo-700">CL {Number(it.quality_score).toFixed(0)}</span>
+                              {pass ? ' ✓' : ''}
+                            </span>
+                          </div>
+                          {(it.violations || []).slice(0, 3).map((v, vi) => (
+                            <div key={vi} className="text-red-700 mt-0.5 truncate" title={v.suggested_fix || ''}>
+                              • {v.article_code ? `[${v.article_code}] ` : ''}{v.violation_type || v.offending_text}
+                            </div>
+                          ))}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* ============================================================ */}
       {/* 3-COLUMN WORKBENCH: EXACT MATCH TO USER'S FIGMA SCREENSHOT  */}
       {/* ============================================================ */}

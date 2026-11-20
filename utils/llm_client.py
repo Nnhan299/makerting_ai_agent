@@ -90,17 +90,16 @@ class LLMClient:
     def __init__(self, model_name: str = None, temperature: float = 0.7, max_retries: int = 3):
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
         self.is_configured = False
-        self.model_name = model_name or os.getenv("LLM_MODEL", "gemini-2.5-flash")
+        self.model_name = model_name or os.getenv("GEMINI_MODEL", os.getenv("LLM_MODEL", "gemini-3.6-flash"))
         self.temperature = temperature
         self.max_retries = max_retries
         
-        # Danh sách fallback models theo thứ tự ưu tiên (ưu tiên dòng 2.5 và 3.6 flash thực tế)
+        # Danh sách fallback models theo thứ tự ưu tiên
         self.fallback_models = [
             self.model_name,
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
             "gemini-3.6-flash",
             "gemini-3.8-flash",
+            "gemini-2.5-flash",
             "gemini-flash-latest"
         ]
         # Loại bỏ trùng lặp
@@ -208,6 +207,10 @@ class LLMClient:
         logger.warning(f"Không thể kết nối Gemini API, kích hoạt Smart Demo Response. Lỗi: {last_error}")
         raw_mock = self._generate_mock_response(system_prompt, user_prompt, as_json=True)
         return extract_json_from_text(raw_mock)
+
+    def generate(self, prompt: str, system_instruction: str = "") -> Any:
+        """Phương thức thực thi chuẩn hóa cho các Agent v3.0, tự động parse JSON."""
+        return self.call_json(system_prompt=system_instruction, user_prompt=prompt)
 
     def _generate_mock_response(self, system_prompt: str, user_prompt: str, as_json: bool = True) -> str:
         """

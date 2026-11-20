@@ -330,6 +330,22 @@ def mark_post_as_published(conn, post_id: int, published_url: str = "") -> bool:
         cursor.close()
 
 
+def soft_delete_posts_by_campaign(conn, campaign_id: int) -> bool:
+    """Đánh dấu ẩn (is_deleted=TRUE) cho các bài viết cũ của chiến dịch thay vì xóa cứng."""
+    is_pg = _is_pg(conn)
+    param_ph = "%s" if is_pg else "?"
+    cursor = conn.cursor()
+    try:
+        if is_pg:
+            cursor.execute(f"UPDATE campaign_posts SET is_deleted = TRUE WHERE campaign_id = {param_ph}", (campaign_id,))
+        else:
+            cursor.execute(f"UPDATE campaign_posts SET is_deleted = 1 WHERE campaign_id = {param_ph}", (campaign_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        cursor.close()
+
+
 def delete_posts_by_campaign(conn, campaign_id: int) -> bool:
     """Xóa tất cả bài viết thuộc 1 chiến dịch."""
     is_pg = _is_pg(conn)
@@ -484,25 +500,27 @@ def create_audit_logs_bulk(conn, logs: List[Dict[str, Any]]) -> List[int]:
             post_id = log["post_id"]
             rule_id = log["rule_id"]
             score = log["compliance_score"]
+            qual_score = log.get("quality_score", 85.0)
+            iter_round = log.get("iteration_round", 1)
             sug = log.get("suggestions", "")
             
             if is_pg:
                 v_val = Json(violations) if Json else json.dumps(violations, ensure_ascii=False)
                 cursor.execute(
                     """INSERT INTO audit_logs 
-                       (post_id, rule_id, compliance_score, violations_json, suggestions)
-                       VALUES (%s, %s, %s, %s, %s)
+                       (post_id, rule_id, compliance_score, quality_score, violations_json, suggestions, iteration_round)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s)
                        RETURNING id""",
-                    (post_id, rule_id, score, v_val, sug)
+                    (post_id, rule_id, score, qual_score, v_val, sug, iter_round)
                 )
                 row = cursor.fetchone()
                 ids.append(row["id"] if isinstance(row, dict) else row[0])
             else:
                 cursor.execute(
                     """INSERT INTO audit_logs 
-                       (post_id, rule_id, compliance_score, violations_json, suggestions)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    (post_id, rule_id, score, json.dumps(violations, ensure_ascii=False), sug)
+                       (post_id, rule_id, compliance_score, quality_score, violations_json, suggestions, iteration_round)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (post_id, rule_id, score, qual_score, json.dumps(violations, ensure_ascii=False), sug, iter_round)
                 )
                 ids.append(cursor.lastrowid)
         conn.commit()
