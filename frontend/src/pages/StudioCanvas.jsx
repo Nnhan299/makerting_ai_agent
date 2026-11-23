@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { 
   Sparkles, 
   Check, 
@@ -25,7 +25,16 @@ import {
   Users
 } from 'lucide-react';
 
-import { updatePostApi, runCampaignPipelineApi, fetchPosts, submitPostFeedback, publishPostNow } from '../api';
+import {
+  updatePostApi,
+  runCampaignPipelineApi,
+  fetchPosts,
+  submitPostFeedback,
+  publishPostNow,
+  generatePostImage,
+  fetchPublishedMetrics,
+} from '../api';
+import AiImageStudioModal from '../components/AiImageStudioModal';
 
 // ── Local 3-layer compliance check (no API call needed for demo) ──
 function runLocalComplianceCheck(content, postKind, disclosureLabel) {
@@ -100,24 +109,105 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
   const [postKind, setPostKind] = useState('organic');
   const [disclosureLabel, setDisclosureLabel] = useState('');
 
-  // ── v3: Closed-loop state ──
-  const [activePostId, setActivePostId] = useState(null);          // id bài thật trong DB (không hardcode)
+  // ── v3.1: Real DB post & published metrics state (loaded dynamically from DB) ──
+  const [campaignPosts, setCampaignPosts] = useState([]);           // danh sách bài viết thật của chiến dịch
+  const [activePostId, setActivePostId] = useState(null);           // id bài thật trong DB (không hardcode)
+  const [activePostMeta, setActivePostMeta] = useState(null);       // status, channel, compliance_score thật
+  const [activePostSocialMetrics, setActivePostSocialMetrics] = useState(null); // từ published_posts_metrics
   const [reflectionTimeline, setReflectionTimeline] = useState([]); // lịch sử Vòng 1→3 từ API
   const [pipelineScores, setPipelineScores] = useState(null);       // điểm tổng thật từ API
   const [isSavingFeedback, setIsSavingFeedback] = useState(false);
   const [isPublishingNow, setIsPublishingNow] = useState(false);
+  const [isGeneratingImg, setIsGeneratingImg] = useState(false);
+  const [showAiImageStudio, setShowAiImageStudio] = useState(false);
   const [actionMsg, setActionMsg] = useState(null);                 // { type: 'ok'|'err', text, url? }
 
-  // Editable post content state
   const [postContent, setPostContent] = useState({
-    title: 'Giải Pháp Phục Hồi Làn Da Nhạy Cảm 2026',
-    hook: 'Đánh thức làn da căng bóng chuẩn thủy tinh chỉ sau 14 ngày cùng Siêu Tinh Chất Phục Hồi PureGlow Serum 2026!',
-    body: 'Công thức Niacinamide 10% kết hợp Ceramide tinh khiết giúp củng cố hàng rào ẩm tự nhiên.',
-    forbiddenPart: 'cam kết 100%',
-    safePart: 'đã được kiểm nghiệm hỗ trợ phục hồi rõ rệt',
-    tail: 'phục hồi cấu trúc da chỉ sau liệu trình đầu tiên mà không gây kích ứng! ✨💧',
-    hashtags: ['#PureGlowVN', '#SerumPureGlow', '#PhucHoiDa', '#KhoaHocLanDa', '#Chamsocda2026']
+    title: '',
+    hook: '',
+    body: '',
+    forbiddenPart: '',
+    safePart: '',
+    tail: '',
+    hashtags: [],
+    media_url: ''
   });
+
+  // Helper áp dữ liệu 1 bài viết từ DB vào khung preview
+  const applyPostToCanvas = (post) => {
+    if (!post) return;
+    setActivePostId(post.id);
+    setActivePostMeta(post);
+    const lines = (post.content || '').split('\n').filter(Boolean);
+    const campHashtag = currentCampaign?.name
+      ? `#${currentCampaign.name.replace(/[^a-zA-Z0-9\u00C0-\u024F]/g, '').slice(0, 20)}`
+      : '#AuraAI';
+    setPostContent({
+      title: post.title || currentCampaign?.name || 'Bài viết chiến dịch',
+      hook: lines[0] || post.title || '',
+      body: lines.slice(1).join('\n') || (post.content || ''),
+      forbiddenPart: '',
+      safePart: '',
+      tail: '',
+      hashtags: Array.isArray(post.hashtags) && post.hashtags.length > 0
+        ? post.hashtags
+        : [campHashtag, '#MarketingAI'],
+      media_url: post.media_url || ''
+    });
+    setHasAppliedFix(false);
+  };
+
+  // Nạp metrics thật (hoặc nhãn mô phỏng) của activePostId từ published_posts_metrics
+  useEffect(() => {
+    let cancelled = false;
+    async function loadPostSocialMetrics() {
+      if (!activePostId) {
+        setActivePostSocialMetrics(null);
+        return;
+      }
+      const list = await fetchPublishedMetrics();
+      if (cancelled || !Array.isArray(list)) return;
+      const match = list.find(m => Number(m.post_id) === Number(activePostId));
+      setActivePostSocialMetrics(match || null);
+    }
+    loadPostSocialMetrics();
+    return () => { cancelled = true; };
+  }, [activePostId]);
+
+  // Tự động tải bài viết thật mỗi khi đổi chiến dịch
+  useEffect(() => {
+    let cancelled = false;
+    async function loadCampaignPosts() {
+      if (!currentCampaign?.id) {
+        setCampaignPosts([]);
+        setActivePostId(null);
+        setActivePostMeta(null);
+        return;
+      }
+      const list = await fetchPosts(currentCampaign.id);
+      if (cancelled) return;
+      if (Array.isArray(list) && list.length > 0) {
+        setCampaignPosts(list);
+        applyPostToCanvas(list[0]);
+      } else {
+        setCampaignPosts([]);
+        setActivePostId(null);
+        setActivePostMeta(null);
+        setPostContent({
+          title: currentCampaign.name || 'Chiến dịch mới',
+          hook: `Chưa có bài viết cho "${currentCampaign.name}".`,
+          body: 'Bấm "Chạy lại Agent Suite" ở cột trái để AI tạo bài viết và hình ảnh riêng cho chiến dịch này.',
+          forbiddenPart: '',
+          safePart: '',
+          tail: '',
+          hashtags: ['#AuraAI'],
+          media_url: ''
+        });
+      }
+    }
+    loadCampaignPosts();
+    return () => { cancelled = true; };
+  }, [currentCampaign?.id]);
 
   // Apply AI optimization fix and sync with DB
   const handleApplyFix = async () => {
@@ -166,18 +256,8 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
         setPipelineStep(4);
         const posts = await fetchPosts(campId);
         if (posts && posts.length > 0) {
-          const firstPost = posts[0];
-          setActivePostId(firstPost.id);
-          const lines = (firstPost.content || '').split('\n').filter(Boolean);
-          setPostContent({
-            title: firstPost.title || '',
-            hook: lines[0] || '',
-            body: lines.slice(1).join(' ') || (firstPost.content || ''),
-            forbiddenPart: '',
-            safePart: '',
-            tail: '',
-            hashtags: Array.isArray(firstPost.hashtags) ? firstPost.hashtags : []
-          });
+          setCampaignPosts(posts);
+          applyPostToCanvas(posts[0]);
         }
       } else {
         setActionMsg({ type: 'err', text: 'Pipeline không trả về kết quả hợp lệ. Kiểm tra backend.' });
@@ -237,6 +317,41 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
     }
   };
 
+  // Tạo ảnh visual poster mới cho bài viết hiện tại và lưu vào DB
+  const handleGenerateImage = async () => {
+    if (!activePostId) {
+      setActionMsg({ type: 'err', text: 'Chưa có bài viết trong DB — hãy chạy Pipeline trước.' });
+      return;
+    }
+    setIsGeneratingImg(true);
+    const res = await generatePostImage(activePostId, postContent.title || postContent.hook);
+    setIsGeneratingImg(false);
+    if (res && res.media_url) {
+      const bustedUrl = `${res.media_url}?t=${Date.now()}`;
+      setPostContent(prev => ({ ...prev, media_url: bustedUrl }));
+      setCampaignPosts(prev => prev.map(p => p.id === activePostId ? { ...p, media_url: bustedUrl } : p));
+      setActionMsg({ type: 'ok', text: 'Đã tạo ảnh visual mới cho bài viết!' });
+    } else {
+      setActionMsg({ type: 'err', text: 'Không tạo được ảnh mới. Kiểm tra backend.' });
+    }
+  };
+
+  // Áp dụng biến thể ảnh chọn từ AI Image Studio v3.1
+  const handleApplyStudioImage = async (mediaUrl) => {
+    setShowAiImageStudio(false);
+    const bustedUrl = `${mediaUrl}?t=${Date.now()}`;
+    setPostContent(prev => ({ ...prev, media_url: bustedUrl }));
+    if (activePostId) {
+      try {
+        await updatePostApi(activePostId, { media_url: mediaUrl });
+        setCampaignPosts(prev => prev.map(p => p.id === activePostId ? { ...p, media_url: bustedUrl } : p));
+        setActionMsg({ type: 'ok', text: 'Đã cập nhật ảnh biến thể từ AI Image Studio vào bài viết!' });
+      } catch (e) {
+        console.warn('Update post media error:', e);
+      }
+    }
+  };
+
   return (
     <div className="space-y-4">
       {/* ============================================================ */}
@@ -249,6 +364,23 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
             <span className="text-slate-400 font-mono">
               {activePostId ? `Bài #${activePostId}` : 'Chưa có bài thật — chạy Pipeline để tạo'}
             </span>
+            {campaignPosts.length > 1 && (
+              <div className="flex items-center gap-1 flex-wrap">
+                {campaignPosts.slice(0, 6).map((p, idx) => (
+                  <button
+                    key={p.id}
+                    onClick={() => applyPostToCanvas(p)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-semibold border transition ${
+                      p.id === activePostId
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Bài {idx + 1}
+                  </button>
+                ))}
+              </div>
+            )}
             {pipelineScores && (
               <>
                 <span className="px-2 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 font-mono font-bold">
@@ -351,17 +483,17 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
         <div className="lg:col-span-3 space-y-4">
           <div className="bg-white rounded-2xl border border-slate-200/90 p-4 shadow-2xs space-y-4">
             
-            {/* Header: PureGlow 2026 */}
+              {/* Header: Campaign name */}
             <div className="flex items-start justify-between">
               <div>
                 <h2 className="text-base font-bold text-slate-900 leading-tight">
-                  {currentCampaign?.name ? currentCampaign.name.replace('Chiến dịch ', '').slice(0, 18) : 'PureGlow 2026'}
+                  {currentCampaign?.name ? currentCampaign.name.replace('Chiến dịch ', '').slice(0, 22) : 'Chưa chọn chiến dịch'}
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">Điều phối 3 Agents & ngữ cảnh</p>
+                <p className="text-xs text-slate-500 mt-0.5">Điều phối 3 Agents &amp; ngữ cảnh</p>
               </div>
               <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-bold font-mono border border-emerald-200 flex items-center gap-1">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                Active
+                {currentCampaign?.status || 'Ready'}
               </span>
             </div>
 
@@ -369,7 +501,7 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
             <div className="space-y-2 pt-1 border-t border-slate-100">
               <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
                 <span>Ma trận điều phối Agent</span>
-                <span className="text-[10px] font-mono text-slate-400">3 Nodes Live</span>
+                <span className="text-[10px] font-mono text-slate-400">3 Agents</span>
               </div>
 
               {/* Agent 1 Card */}
@@ -385,10 +517,10 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-900 truncate">Agent 1: Market Intel</span>
                     <span className="text-[10px] font-bold text-emerald-600 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-200">
-                      {pipelineStep === 1 ? 'Đang chạy' : 'Done'}
+                      {pipelineStep === 1 ? 'Đang chạy' : (currentCampaign ? 'Sẵn sàng' : 'Chờ')}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-400 font-mono block mt-0.5">Insight dataset v4.1</span>
+                  <span className="text-[11px] text-slate-400 font-mono block mt-0.5">{currentCampaign?.product_name || 'Chưa có sản phẩm'}</span>
                 </div>
               </div>
 
@@ -405,10 +537,10 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-900 truncate">Agent 2: Copywriter</span>
                     <span className="text-[10px] font-bold text-indigo-600 font-mono">
-                      {pipelineStep === 2 ? 'Đang sinh' : '12 Posts'}
+                      {pipelineStep === 2 ? 'Đang sinh' : `${campaignPosts.length} Posts`}
                     </span>
                   </div>
-                  <span className="text-[11px] text-slate-400 font-mono block mt-0.5">Omnichannel generated</span>
+                  <span className="text-[11px] text-slate-400 font-mono block mt-0.5">Omnichannel Copywriter</span>
                 </div>
               </div>
 
@@ -416,34 +548,24 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
               <div className={`p-2.5 rounded-xl border transition ${
                 pipelineStep === 3
                   ? 'bg-amber-50 border-amber-400 ring-2 ring-amber-200'
-                  : hasAppliedFix
+                  : (activePostMeta?.compliance_score ?? 100) >= 90
                   ? 'bg-emerald-50/50 border-emerald-200'
                   : 'bg-rose-50/50 border-rose-200/80'
               } flex items-start gap-2.5`}>
                 <div className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 mt-0.5 ${
-                  hasAppliedFix ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-600'
+                  (activePostMeta?.compliance_score ?? 100) >= 90 ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-600'
                 }`}>
-                  {pipelineStep === 3 ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : hasAppliedFix ? (
-                    <Check className="w-3.5 h-3.5 stroke-[3]" />
-                  ) : (
-                    <AlertTriangle className="w-3.5 h-3.5" />
-                  )}
+                  {pipelineStep === 3 ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5 stroke-[3]" />}
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-900 truncate">Agent 3: Compliance</span>
-                    <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded border ${
-                      hasAppliedFix 
-                        ? 'text-emerald-700 bg-emerald-100 border-emerald-200' 
-                        : 'text-rose-600 bg-rose-100/80 border-rose-200'
-                    }`}>
-                      {hasAppliedFix ? '0 Cảnh báo' : '1 Cảnh báo'}
+                    <span className="text-[10px] font-bold px-1.5 py-0.2 rounded border text-emerald-700 bg-emerald-100 border-emerald-200">
+                      {activePostMeta?.compliance_score != null ? `${activePostMeta.compliance_score}/100` : '3-Layer Audit'}
                     </span>
                   </div>
                   <span className="text-[11px] text-slate-500 font-mono block mt-0.5">
-                    {hasAppliedFix ? 'Đạt chuẩn 100% Brand Safe' : 'Từ cấm y tế & cam kết'}
+                    Brand Auditor &amp; Legal KB
                   </span>
                 </div>
               </div>
@@ -451,47 +573,12 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
 
             {/* Tham Số Brief Section */}
             <div className="space-y-3 pt-2 border-t border-slate-100 text-xs">
-              <span className="text-xs font-semibold text-slate-700 block">
-                Tham số Brief chiến dịch
-              </span>
-
-              {/* Giọng điệu */}
-              <div className="space-y-1">
-                <span className="text-slate-500 text-[11px]">Giọng điệu thương hiệu</span>
-                <div className="flex items-center justify-between p-2 rounded-xl bg-slate-50 border border-slate-200 font-semibold text-slate-800">
-                  <span className="flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-indigo-600" /> Chuyên gia & Thân thiện
-                  </span>
-                  <span className="text-slate-400 text-xs">⇅</span>
-                </div>
-              </div>
-
-              {/* Đối tượng mục tiêu */}
+              <span className="text-xs font-semibold text-slate-700 block">Tham số Brief chiến dịch</span>
               <div className="space-y-1">
                 <span className="text-slate-500 text-[11px]">Đối tượng mục tiêu</span>
                 <div className="flex items-center justify-between p-2 rounded-xl bg-slate-50 border border-slate-200 font-medium text-slate-800">
-                  <span>Phụ nữ 25-35 • Da nhạy cảm</span>
-                  <Users className="w-3.5 h-3.5 text-slate-400" />
-                </div>
-              </div>
-
-              {/* Từ cấm theo dõi */}
-              <div className="space-y-1.5">
-                <div className="flex justify-between items-center text-[11px]">
-                  <span className="text-slate-500">Từ cấm theo dõi</span>
-                  <span className="text-rose-600 font-mono font-bold">14 từ cấm</span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  <span className="px-2 py-0.5 rounded-md bg-rose-50 text-rose-600 text-[11px] font-semibold border border-rose-200/80">
-                    trị dứt điểm
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md bg-rose-100 text-rose-700 text-[11px] font-bold border border-rose-300">
-                    cam kết 100%
-                  </span>
-                  <span className="px-2 py-0.5 rounded-md bg-rose-50 text-rose-600 text-[11px] font-semibold border border-rose-200/80">
-                    thần dược
-                  </span>
-                  <span className="text-slate-400 text-[11px] self-center ml-1">+11 khác</span>
+                  <span className="truncate">{currentCampaign?.target_audience || 'Chưa cấu hình'}</span>
+                  <Users className="w-3.5 h-3.5 text-slate-400 shrink-0" />
                 </div>
               </div>
             </div>
@@ -574,11 +661,13 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
               <div className="p-4 flex items-center justify-between">
                 <div className="flex items-center gap-2.5">
                   <div className="w-9 h-9 rounded-md bg-[#2563EB] text-white flex items-center justify-center font-bold text-xs tracking-wider">
-                    PG
+                    {(currentCampaign?.name || 'AA').replace(/[^a-zA-Z0-9]/g, '').slice(0, 2).toUpperCase() || 'AA'}
                   </div>
                   <div>
                     <div className="flex items-center gap-1">
-                      <span className="font-bold text-sm text-slate-900">PureGlow VN</span>
+                      <span className="font-bold text-sm text-slate-900">
+                        {currentCampaign?.name || 'AuraAI Brand'}
+                      </span>
                       <span className="w-3.5 h-3.5 rounded-full bg-[#2563EB] text-white flex items-center justify-center text-[9px] font-bold">✓</span>
                     </div>
                     <div className="text-[11px] text-slate-400 flex items-center gap-1">
@@ -596,47 +685,104 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
                 <p>
                   ✨ {postContent.hook}
                 </p>
-                <p>
-                  {postContent.body}{' '}
-                  {hasAppliedFix ? (
-                    <span className="bg-emerald-100 text-emerald-800 font-bold px-1 rounded border border-emerald-300">
-                      {postContent.safePart}
-                    </span>
-                  ) : (
-                    <span className="bg-red-100 text-red-600 font-bold px-1 rounded border border-red-300 underline decoration-red-500">
-                      {postContent.forbiddenPart}
-                    </span>
-                  )}{' '}
-                  {postContent.tail}
+                <p className="whitespace-pre-line">
+                  {postContent.body}
+                  {(postContent.forbiddenPart || postContent.safePart) && (
+                    <>
+                      {' '}
+                      {hasAppliedFix ? (
+                        <span className="bg-emerald-100 text-emerald-800 font-bold px-1 rounded border border-emerald-300">
+                          {postContent.safePart}
+                        </span>
+                      ) : (
+                        <span className="bg-red-100 text-red-600 font-bold px-1 rounded border border-red-300 underline decoration-red-500">
+                          {postContent.forbiddenPart}
+                        </span>
+                      )}
+                    </>
+                  )}
+                  {postContent.tail ? ` ${postContent.tail}` : ''}
                 </p>
                 <div className="text-[#2563EB] font-medium flex flex-wrap gap-1 text-[11px]">
                   {postContent.hashtags.map(h => <span key={h}>{h}</span>)}
                 </div>
               </div>
 
-              {/* Product Image Preview with Overlays */}
-              <div className="relative bg-slate-900 overflow-hidden flex items-center justify-center">
-                <img 
-                  src="/pureglow_serum.png" 
-                  alt="PureGlow Luxury Facial Serum" 
-                  className="w-full object-cover object-center"
-                />
+              {/* Product Media Preview (tự nhận diện Video .mp4 hay Ảnh, kèm nút tạo ảnh mới) */}
+              <div className="relative bg-slate-900 overflow-hidden flex items-center justify-center min-h-[260px]">
+                {postContent.media_url ? (
+                  /\.(mp4|mov|webm)(\?|$)/i.test(postContent.media_url) ? (
+                    <video
+                      key={postContent.media_url}
+                      controls
+                      playsInline
+                      className="w-full max-h-[460px] object-contain bg-black"
+                      src={postContent.media_url}
+                    />
+                  ) : (
+                    <img
+                      src={postContent.media_url}
+                      alt={postContent.title || 'Post Visual'}
+                      className="w-full max-h-[460px] object-cover object-center"
+                    />
+                  )
+                ) : (
+                  <div className="p-8 text-center text-slate-300 space-y-3">
+                    <Camera className="w-8 h-8 mx-auto text-slate-400" />
+                    <p className="text-xs">Bài viết chưa có hình ảnh minh họa</p>
+                    <button
+                      onClick={() => setShowAiImageStudio(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold rounded-lg shadow-sm transition"
+                    >
+                      <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                      Mở AI Image Studio Tạo Ảnh
+                    </button>
+                  </div>
+                )}
+                <div className="absolute top-3 right-3 flex items-center gap-2">
+                  <button
+                    onClick={() => setShowAiImageStudio(true)}
+                    className="bg-indigo-600/90 hover:bg-indigo-600 text-white text-[11px] font-bold px-3 py-1.5 rounded-lg border border-indigo-400/30 backdrop-blur-sm flex items-center gap-1.5 shadow-md transition"
+                    title="Mở AI Image Studio v3.1 (Tải ảnh sản phẩm, bối cảnh studio, đa tỷ lệ & biến thể)"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+                    AI Image Studio v3.1
+                  </button>
+                  {activePostId && (
+                    <button
+                      onClick={handleGenerateImage}
+                      disabled={isGeneratingImg}
+                      className="bg-slate-900/80 hover:bg-slate-900 text-white text-[11px] font-bold px-3 py-1.5 rounded-lg border border-white/20 backdrop-blur-sm flex items-center gap-1.5 shadow transition disabled:opacity-60"
+                      title="Tạo nhanh poster bằng GraphicPosterAdapter"
+                    >
+                      {isGeneratingImg ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+                      {isGeneratingImg ? 'Đang tạo...' : 'Poster nhanh'}
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {/* Reactions Count */}
+              {/* Reactions Count (100% Real DB Metrics or Honest Empty/Simulated Notice) */}
               <div className="px-4 py-2 border-b border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
-                <div className="flex items-center gap-1.5">
-                  <div className="flex -space-x-1">
-                    <span className="w-4 h-4 rounded-full bg-blue-500 text-white flex items-center justify-center text-[8px]">👍</span>
-                    <span className="w-4 h-4 rounded-full bg-red-500 text-white flex items-center justify-center text-[8px]">❤️</span>
-                  </div>
-                  <span className="font-medium text-slate-700 ml-1">2.4k lượt thích</span>
-                </div>
-                <div className="flex items-center gap-3">
-                  <span>318 bình luận</span>
-                  <span>•</span>
-                  <span>86 lượt chia sẻ</span>
-                </div>
+                {activePostSocialMetrics ? (
+                  <>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-slate-700">
+                        {activePostSocialMetrics.likes ?? 0} lượt thích
+                      </span>
+                      {activePostSocialMetrics.is_simulated && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">Mô phỏng</span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span>{activePostSocialMetrics.comments ?? 0} bình luận</span>
+                      <span>•</span>
+                      <span>{activePostSocialMetrics.shares ?? 0} lượt chia sẻ</span>
+                    </div>
+                  </>
+                ) : (
+                  <span className="text-slate-400 italic">Chưa có số liệu tương tác thực (bài viết chưa xuất bản hoặc chưa đồng bộ)</span>
+                )}
               </div>
 
               {/* Action Bar */}
@@ -654,39 +800,29 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
             </div>
           )}
 
-          {/* TIKTOK SCRIPT PREVIEW */}
+          {/* TIKTOK SCRIPT PREVIEW (Dynamic from Active DB Post) */}
           {activeChannel === 'TikTok Script Card' && (
             <div className="bg-slate-900 text-white rounded-2xl p-5 border border-slate-800 shadow-sm space-y-4">
               <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                 <div className="flex items-center gap-2">
                   <Video className="w-4 h-4 text-pink-500" />
-                  <span className="font-bold text-sm">Kịch bản Video TikTok (45s)</span>
+                  <span className="font-bold text-sm">Kịch bản Video Ngắn — {activePostId ? `Bài #${activePostId}` : 'Chưa chọn bài'}</span>
                 </div>
-                <span className="text-[10px] font-mono bg-pink-500/20 text-pink-400 px-2 py-0.5 rounded border border-pink-500/30">
-                  Hook Retention: 88%
+                <span className="text-[10px] font-mono bg-white/10 text-slate-200 px-2 py-0.5 rounded border border-white/20">
+                  {activePostMeta?.channel || 'TikTok'}
                 </span>
               </div>
 
               <div className="space-y-3 text-xs leading-relaxed">
                 <div className="bg-white/5 p-3 rounded-xl border border-white/10 space-y-1">
-                  <span className="text-[10px] font-mono text-cyan-400 font-bold">[00:00 - 00:05] HOOK GÂY TÒ MÒ:</span>
-                  <p className="text-slate-300">"Da mẩn đỏ, căng rát mỗi khi giao mùa? Đừng vội mua kem dưỡng đắt tiền nếu chưa biết bí mật này!"</p>
+                  <span className="text-[10px] font-mono text-cyan-400 font-bold">HOOK / TIÊU ĐỀ:</span>
+                  <p className="text-slate-300">{postContent.hook || postContent.title || 'Chưa có nội dung bài viết.'}</p>
                 </div>
 
                 <div className="bg-white/5 p-3 rounded-xl border border-white/10 space-y-1">
-                  <span className="text-[10px] font-mono text-purple-400 font-bold">[00:05 - 00:30] BODY & DEMO:</span>
-                  <p className="text-slate-300">Cận cảnh giọt Serum PureGlow thẩm thấu nhanh vào da. Thử nghiệm độ ẩm tăng từ 28% lên 76% ngay trên máy đo da liễu.</p>
+                  <span className="text-[10px] font-mono text-purple-400 font-bold">NỘI DUNG CHÍNH:</span>
+                  <p className="text-slate-300 whitespace-pre-line">{postContent.body || 'Chạy Pipeline để AI tạo nội dung từ dữ liệu chiến dịch.'}</p>
                 </div>
-
-                <div className="bg-white/5 p-3 rounded-xl border border-white/10 space-y-1">
-                  <span className="text-[10px] font-mono text-emerald-400 font-bold">[00:30 - 00:45] CALL TO ACTION:</span>
-                  <p className="text-slate-300">"Bấm ngay vào giỏ hàng bên dưới để nhận voucher độc quyền 30% cho 50 người nhanh tay nhất hôm nay!"</p>
-                </div>
-              </div>
-
-              <div className="flex items-center gap-2 pt-2 text-[11px] font-mono text-slate-400">
-                <Music className="w-3.5 h-3.5 text-pink-400" />
-                <span>Trending Sound: Lofi Skincare Chill Beat (120k videos)</span>
               </div>
             </div>
           )}
@@ -699,23 +835,48 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
                   <Camera className="w-4 h-4 text-purple-600" />
                   <span className="font-bold text-xs text-slate-900">Instagram Carousel (Slide 1/4)</span>
                 </div>
-                <div className="flex gap-1">
-                  <span className="w-2 h-2 rounded-full bg-purple-600" />
-                  <span className="w-2 h-2 rounded-full bg-slate-200" />
-                  <span className="w-2 h-2 rounded-full bg-slate-200" />
-                  <span className="w-2 h-2 rounded-full bg-slate-200" />
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => setShowAiImageStudio(true)}
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold px-2.5 py-1 rounded-lg flex items-center gap-1 transition"
+                  >
+                    <Sparkles className="w-3 h-3 text-amber-300" />
+                    AI Image Studio
+                  </button>
+                  <div className="flex gap-1">
+                    <span className="w-2 h-2 rounded-full bg-purple-600" />
+                    <span className="w-2 h-2 rounded-full bg-slate-200" />
+                    <span className="w-2 h-2 rounded-full bg-slate-200" />
+                    <span className="w-2 h-2 rounded-full bg-slate-200" />
+                  </div>
                 </div>
               </div>
 
-              <div className="aspect-square bg-slate-100 rounded-xl overflow-hidden relative">
-                <img 
-                  src="https://images.unsplash.com/photo-1556228720-195a672e8a03?w=800&auto=format&fit=crop&q=80" 
-                  alt="Serum Botanical Texture" 
-                  className="w-full h-full object-cover"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent flex flex-col justify-end p-5 text-white">
-                  <span className="text-[10px] font-mono uppercase tracking-widest text-emerald-300">CHĂM SÓC DA KHOA HỌC</span>
-                  <h3 className="text-lg font-extrabold leading-snug">4 Bước Phục Hồi Hàng Rào Ẩm Chuẩn Y Khoa</h3>
+              <div className="aspect-square bg-slate-900 rounded-xl overflow-hidden relative flex items-center justify-center">
+                {postContent.media_url ? (
+                  /\.(mp4|mov|webm)(\?|$)/i.test(postContent.media_url) ? (
+                    <video
+                      key={postContent.media_url}
+                      controls
+                      playsInline
+                      className="w-full h-full object-contain bg-black"
+                      src={postContent.media_url}
+                    />
+                  ) : (
+                    <img
+                      src={postContent.media_url}
+                      alt={postContent.title || 'Instagram Visual'}
+                      className="w-full h-full object-cover"
+                    />
+                  )
+                ) : (
+                  <Camera className="w-8 h-8 text-slate-500" />
+                )}
+                <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-transparent flex flex-col justify-end p-5 text-white">
+                  <span className="text-[10px] font-mono uppercase tracking-widest text-emerald-300">
+                    {(currentCampaign?.name || 'AURAAI CAMPAIGN').toUpperCase()}
+                  </span>
+                  <h3 className="text-lg font-extrabold leading-snug">{postContent.title}</h3>
                 </div>
               </div>
 
@@ -730,17 +891,23 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
             </div>
           )}
 
-          {/* Bottom Auto-Sync Status Bar */}
-          <div className="flex items-center justify-center gap-2 text-[11px] font-mono text-slate-500 py-1">
-            <span className="flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-              Auto-Sync FB & TikTok
-            </span>
-            <span>•</span>
-            <span>Draft #12-Serum-PureGlow</span>
-            <span>•</span>
-            <span>Auto-saved 14:28:09</span>
-          </div>
+          {/* Bottom Real Post Status Bar */}
+          {activePostId && (
+            <div className="flex items-center justify-center gap-2 text-[11px] font-mono text-slate-500 py-1">
+              <span className="flex items-center gap-1">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+                PostgreSQL Live
+              </span>
+              <span>•</span>
+              <span>{activePostMeta?.status || 'Draft'} #{activePostId} — {currentCampaign?.name || 'Chiến dịch'}</span>
+              {activePostMeta?.scheduled_date && (
+                <>
+                  <span>•</span>
+                  <span>Lịch: {activePostMeta.scheduled_date}</span>
+                </>
+              )}
+            </div>
+          )}
 
         </div>
 
@@ -761,99 +928,98 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
               <ShieldCheck className="w-5 h-5 text-indigo-600" />
             </div>
 
-            {/* Compliance Score Dial */}
-            <div className="space-y-1">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-xs text-slate-500 font-medium">Chỉ số tuân thủ</span>
-                  <div className="text-3xl font-black text-slate-900 tracking-tight">
-                    {hasAppliedFix ? '98' : '88'}<span className="text-sm font-bold text-slate-400">/100</span>
+            {/* Dynamic Compliance Score Dial */}
+            {(() => {
+              const liveCheck = runLocalComplianceCheck(currentPostText(), postKind, disclosureLabel);
+              const displayScore = hasAppliedFix ? liveCheck.score : (activePostMeta?.compliance_score ?? liveCheck.score);
+              const isSafe = displayScore >= 90;
+              return (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <span className="text-xs text-slate-500 font-medium">Chỉ số tuân thủ</span>
+                      <div className="text-3xl font-black text-slate-900 tracking-tight">
+                        {activePostId || currentPostText() ? (
+                          <>{displayScore}<span className="text-sm font-bold text-slate-400">/100</span></>
+                        ) : (
+                          <span className="text-sm font-semibold text-slate-400">Chưa có dữ liệu</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="relative w-14 h-14 flex items-center justify-center">
+                      <svg className="w-14 h-14 -rotate-90" viewBox="0 0 36 36">
+                        <path
+                          className="text-slate-100"
+                          strokeWidth="3.5"
+                          stroke="currentColor"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                        <path
+                          className={isSafe ? 'text-emerald-500' : 'text-amber-500'}
+                          strokeDasharray={`${displayScore}, 100`}
+                          strokeWidth="3.5"
+                          strokeLinecap="round"
+                          stroke="currentColor"
+                          fill="none"
+                          d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
+                        />
+                      </svg>
+                      <div className="absolute inset-0 flex items-center justify-center text-xs">
+                        <Sparkles className="w-4 h-4 text-indigo-600" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className={`text-xs font-semibold flex items-center gap-1.5 ${isSafe ? 'text-emerald-700' : 'text-amber-600'}`}>
+                    {isSafe ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
+                    <span>{isSafe ? 'Đạt chuẩn an toàn thương hiệu' : `Phát hiện ${liveCheck.findings.length} lưu ý cần rà soát`}</span>
                   </div>
                 </div>
+              );
+            })()}
 
-                {/* Circular indicator */}
-                <div className="relative w-14 h-14 flex items-center justify-center">
-                  <svg className="w-14 h-14 -rotate-90" viewBox="0 0 36 36">
-                    <path
-                      className="text-slate-100"
-                      strokeWidth="3.5"
-                      stroke="currentColor"
-                      fill="none"
-                      d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-                    />
-                    <path
-                      className={hasAppliedFix ? 'text-emerald-500' : 'text-indigo-600'}
-                      strokeDasharray={`${hasAppliedFix ? 98 : 88}, 100`}
-                      strokeWidth="3.5"
-                      strokeLinecap="round"
-                      stroke="currentColor"
-                      fill="none"
-                      d="M18 2.0845 a 15.9155 15.9155 0 0 1 0 31.831 a 15.9155 15.9155 0 0 1 0 -31.831"
-                    />
-                  </svg>
-                  <div className="absolute inset-0 flex items-center justify-center text-xs">
-                    <Sparkles className="w-4 h-4 text-indigo-600" />
+            {/* Dynamic Findings Card (tính từ nội dung thực tế) */}
+            {(() => {
+              const liveCheck = runLocalComplianceCheck(currentPostText(), postKind, disclosureLabel);
+              if (liveCheck.findings.length === 0) {
+                return (
+                  <div className="p-3 rounded-xl bg-emerald-50/70 border border-emerald-200 text-xs space-y-1">
+                    <div className="font-bold text-emerald-700 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Không phát hiện từ khóa vi phạm</span>
+                    </div>
+                    <p className="text-xs text-emerald-700/90 leading-relaxed">
+                      Nội dung hiện tại chưa ghi nhận cụm từ cấm tuyệt đối hay ngôn ngữ y tế rủi ro.
+                    </p>
                   </div>
+                );
+              }
+              return (
+                <div className="space-y-2.5">
+                  <div className="p-3 rounded-xl bg-rose-50/80 border border-rose-200 text-xs space-y-1.5">
+                    <div className="font-bold text-rose-700 flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                      <span>Phát hiện {liveCheck.findings.length} từ khóa cần rà soát</span>
+                    </div>
+                    {liveCheck.findings.map((f, idx) => (
+                      <div key={idx} className="text-xs text-rose-700 border-t border-rose-200/70 pt-1">
+                        <span className="font-mono font-bold">[{f.rule_code}]</span> "{f.matched_text}" — {f.message}
+                        <div className="text-emerald-700 font-semibold mt-0.5">→ {f.suggestion}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <button
+                    onClick={handleApplyFix}
+                    className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-1.5 shadow-xs transition active:scale-[0.98] cursor-pointer"
+                  >
+                    <Wand2 className="w-3.5 h-3.5" />
+                    <span>{hasAppliedFix ? 'Khôi phục bản gốc ban đầu' : 'Áp dụng đề xuất an toàn'}</span>
+                  </button>
                 </div>
-              </div>
-              
-              <div className={`text-xs font-semibold flex items-center gap-1.5 ${
-                hasAppliedFix ? 'text-emerald-700' : 'text-rose-600'
-              }`}>
-                {hasAppliedFix ? <CheckCircle2 className="w-3.5 h-3.5 shrink-0" /> : <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
-                <span>{hasAppliedFix ? 'Đạt chuẩn an toàn thương hiệu 100%' : 'Phát hiện từ ngữ vi phạm'}</span>
-              </div>
-            </div>
-
-            {/* Red Alert Card */}
-            {!hasAppliedFix && (
-              <div className="p-3 rounded-xl bg-rose-50/80 border border-rose-200 text-xs space-y-1">
-                <div className="font-bold text-rose-700 flex items-center gap-1.5">
-                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                  <span>Phát hiện từ cấm tuyệt đối</span>
-                </div>
-                <p className="text-xs text-rose-600 leading-relaxed">
-                  Cụm từ <strong>"cam kết 100%"</strong> vi phạm điều lệ quy chuẩn quảng cáo mỹ phẩm & bảo vệ người tiêu dùng.
-                </p>
-              </div>
-            )}
-
-            {/* AI Optimization Suggestion Card */}
-            <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200/90 text-xs space-y-2">
-              <div className="flex items-center justify-between font-bold">
-                <span className="flex items-center gap-1.5 text-indigo-900">
-                  <Wand2 className="w-3.5 h-3.5 text-indigo-600" />
-                  Đề xuất AI Tối ưu an toàn
-                </span>
-                <span className="text-emerald-700 font-mono text-[10px] bg-emerald-100 px-1.5 py-0.2 rounded font-bold">
-                  +10 Điểm
-                </span>
-              </div>
-
-              <div className="space-y-1 text-xs">
-                <div className="text-slate-500 font-mono text-[10px]">
-                  BẢN GỐC (VI PHẠM):
-                </div>
-                <div className="text-rose-600 line-through font-medium">
-                  "...cam kết 100% phục hồi..."
-                </div>
-                <div className="text-slate-500 font-mono text-[10px] pt-1">
-                  ĐỀ XUẤT AN TOÀN:
-                </div>
-                <div className="text-emerald-700 font-semibold">
-                  "...đã được kiểm nghiệm hỗ trợ phục hồi rõ rệt..."
-                </div>
-              </div>
-
-              {/* Action Button: Áp dụng gợi ý ngay */}
-              <button 
-                onClick={handleApplyFix}
-                className="w-full bg-indigo-600 hover:bg-indigo-700 text-white py-2 px-3 rounded-xl font-semibold text-xs flex items-center justify-center gap-1.5 shadow-xs transition active:scale-[0.98] cursor-pointer"
-              >
-                <Wand2 className="w-3.5 h-3.5" />
-                <span>{hasAppliedFix ? 'Khôi phục bản gốc ban đầu' : 'Áp dụng đề xuất an toàn'}</span>
-              </button>
-            </div>
+              );
+            })()}
 
             {/* Checklist: Hạng mục kiểm tra */}
             <div className="space-y-2 pt-1 border-t border-slate-100 text-xs">
@@ -971,6 +1137,15 @@ export default function StudioCanvas({ currentCampaign, onApprovePost, isApprove
           </div>
         </div>
       )}
+
+      {/* AI Image Studio Modal v3.1 */}
+      <AiImageStudioModal
+        isOpen={showAiImageStudio}
+        onClose={() => setShowAiImageStudio(false)}
+        post={campaignPosts.find(p => p.id === activePostId) || { id: activePostId, title: postContent.title }}
+        campaign={currentCampaign}
+        onApplyImage={handleApplyStudioImage}
+      />
     </div>
   );
 }
