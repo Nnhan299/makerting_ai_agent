@@ -21,7 +21,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 
-import { fetchUsers, createUserApi, deleteUserApi, saveApiKeysApi, clearCacheApi } from '../api';
+import { fetchUsers, fetchStats, fetchApiKeysConfig, createUserApi, deleteUserApi, saveApiKeysApi, clearCacheApi } from '../api';
 
 export default function AdminPortal({ currentUser, onSwitchUser }) {
   const [activeTab, setActiveTab] = useState('users');
@@ -30,18 +30,13 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
   const [showAddUserModal, setShowAddUserModal] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
 
-  // Form states
-  const [geminiKey, setGeminiKey] = useState('AIzaSyD_MOCK_GEMINI_API_KEY_SECURE_MASKED');
-  const [fbPageId, setFbPageId] = useState('104829104812345');
-  const [fbToken, setFbToken] = useState('EAAGm0PX4ZB9...long_lived_token_meta_2026');
-  const [tiktokSecret, setTiktokSecret] = useState('tt_sec_89f029410adfe81923');
+  // Form states (không lưu hoặc gán sẵn API key bí mật ở Frontend)
+  const [geminiKey, setGeminiKey] = useState('');
+  const [keyConfigStatus, setKeyConfigStatus] = useState(null);
+  const [adminActionMsg, setAdminActionMsg] = useState(null);
 
-  const [users, setUsers] = useState([
-    { id: 1, initials: 'NM', username: 'admin', name: 'Nguyễn Nhật Minh', role: 'System Admin', email: 'minh.admin@aura.ai', status: 'Active', last_login: '14:20 Hôm nay', two_fa: true },
-    { id: 2, initials: 'NH', username: 'nhan', name: 'Nhan Tran', role: 'Marketing Lead', email: 'nhan_2251220268@dau.edu.vn', status: 'Active', last_login: '14:28 Hôm nay', two_fa: true },
-    { id: 3, initials: 'LN', username: 'nam.creator', name: 'Lê Hoàng Nam', role: 'Content Creator', email: 'nam.creator@aura.ai', status: 'Active', last_login: 'Hôm qua', two_fa: true },
-    { id: 4, initials: 'TA', username: 'anh.reviewer', name: 'Trần Quỳnh Anh', role: 'Compliance Auditor', email: 'anh.auditor@aura.ai', status: 'Active', last_login: '3 ngày trước', two_fa: false }
-  ]);
+  const [systemStats, setSystemStats] = useState(null);
+  const [users, setUsers] = useState([]);
 
   const [newUser, setNewUser] = useState({
     username: '',
@@ -50,48 +45,60 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
     role: 'Content Creator'
   });
 
-  // Fetch users from DB
+  // Fetch users, real system stats & masked key configuration status from DB/backend
   useEffect(() => {
-    async function loadUsers() {
-      const dbUsers = await fetchUsers();
-      if (dbUsers && dbUsers.length > 0) {
+    async function loadAdminData() {
+      const [dbUsers, dbStats, dbKeyCfg] = await Promise.all([
+        fetchUsers(),
+        fetchStats(),
+        fetchApiKeysConfig(),
+      ]);
+      if (Array.isArray(dbUsers)) {
         setUsers(dbUsers.map(u => ({
           ...u,
-          initials: (u.name || u.username).split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase(),
-          status: 'Active',
-          last_login: '14:28 Hôm nay',
+          initials: (u.name || u.username || 'U').split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase(),
+          status: u.status || 'Active',
+          last_login: u.last_login || 'Đồng bộ DB',
           two_fa: true
         })));
       }
+      if (dbStats) {
+        setSystemStats(dbStats);
+      }
+      if (dbKeyCfg) {
+        setKeyConfigStatus(dbKeyCfg);
+      }
     }
-    loadUsers();
+    loadAdminData();
   }, []);
 
   const handleSaveKeys = async (e) => {
     e.preventDefault();
-    try {
-      await saveApiKeysApi({
-        gemini_key: geminiKey,
-        tiktok_key: tiktokSecret,
-        meta_token: fbToken
-      });
-      setApiKeySaved(true);
-      setTimeout(() => setApiKeySaved(false), 3000);
-    } catch {
-      setApiKeySaved(true);
-      setTimeout(() => setApiKeySaved(false), 3000);
+    setAdminActionMsg(null);
+    const res = await saveApiKeysApi(
+      { gemini_api_key: geminiKey },
+      currentUser?.role || ''
+    );
+    if (res?.error) {
+      setAdminActionMsg({ type: 'err', text: res.detail || 'Không lưu được cấu hình khóa API.' });
+      return;
     }
+    setApiKeySaved(true);
+    setGeminiKey('');
+    const refreshed = await fetchApiKeysConfig();
+    if (refreshed) setKeyConfigStatus(refreshed);
+    setTimeout(() => setApiKeySaved(false), 3000);
   };
 
   const handleClearCache = async () => {
-    try {
-      await clearCacheApi();
-      setCacheCleared(true);
-      setTimeout(() => setCacheCleared(false), 2500);
-    } catch {
-      setCacheCleared(true);
-      setTimeout(() => setCacheCleared(false), 2500);
+    setAdminActionMsg(null);
+    const res = await clearCacheApi(currentUser?.role || '');
+    if (res?.error) {
+      setAdminActionMsg({ type: 'err', text: res.detail || 'Không đủ quyền xóa cache.' });
+      return;
     }
+    setCacheCleared(true);
+    setTimeout(() => setCacheCleared(false), 2500);
   };
 
   const handleAddUser = async (e) => {
@@ -128,8 +135,13 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
   };
 
   const handleDeleteUser = async (id) => {
+    setAdminActionMsg(null);
+    const res = await deleteUserApi(id, currentUser?.role || '');
+    if (res?.error) {
+      setAdminActionMsg({ type: 'err', text: res.detail || 'Chỉ Admin mới có quyền xóa tài khoản.' });
+      return;
+    }
     setUsers(users.filter(u => u.id !== id));
-    await deleteUserApi(id);
   };
 
   const filteredUsers = users.filter(u => 
@@ -190,20 +202,27 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
         {/* Stat 1: System Health */}
         <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2">
           <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-400 uppercase">
-            <span>SYSTEM HEALTH SLA</span>
+            <span>TRẠNG THÁI HỆ THỐNG</span>
             <span className="w-6 h-6 rounded-md bg-emerald-100 text-emerald-700 flex items-center justify-center">
               <Activity className="w-3.5 h-3.5" />
             </span>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-black text-slate-900 tracking-tight">99.98%</span>
-            <span className="text-xs font-mono font-bold text-emerald-600">Operational</span>
+            <span className="text-2xl font-black text-slate-900 tracking-tight">
+              {systemStats ? systemStats.system_health : 'Chưa kết nối'}
+            </span>
+            <span className="text-xs font-mono font-bold text-emerald-600">
+              {systemStats ? `${systemStats.campaigns_count ?? 0} chiến dịch` : 'API offline'}
+            </span>
           </div>
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
             <span className="flex items-center gap-1">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> All 14 Microservices UP
+              <span className={`w-1.5 h-1.5 rounded-full ${systemStats ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+              {systemStats ? `${systemStats.posts_count ?? 0} bài viết trong DB` : 'Chờ /api/stats'}
             </span>
-            <span className="text-emerald-700 font-bold">0 Outages</span>
+            <span className="text-emerald-700 font-bold">
+              {systemStats ? `${systemStats.outages ?? 0} Outages` : '--'}
+            </span>
           </div>
         </div>
 
@@ -216,12 +235,22 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
             </span>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-black text-slate-900 tracking-tight">4.82M</span>
-            <span className="text-xs font-mono font-bold text-[#3525CD]">($142.80)</span>
+            <span className="text-3xl font-black text-slate-900 tracking-tight">
+              {systemStats
+                ? (systemStats.total_tokens_used >= 1000000
+                    ? `${(systemStats.total_tokens_used / 1000000).toFixed(2)}M`
+                    : systemStats.total_tokens_used >= 1000
+                      ? `${(systemStats.total_tokens_used / 1000).toFixed(1)}K`
+                      : String(systemStats.total_tokens_used ?? 0))
+                : 'Chưa có dữ liệu'}
+            </span>
+            {systemStats && (
+              <span className="text-xs font-mono font-bold text-[#3525CD]">({systemStats.token_cost || '$0.0000'})</span>
+            )}
           </div>
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
-            <span>Budget Cap: $500.00</span>
-            <span className="text-indigo-600 font-bold">28.5% quota</span>
+            <span>Nguồn: bảng ai_jobs</span>
+            <span className="text-indigo-600 font-bold">Real DB</span>
           </div>
         </div>
 
@@ -234,12 +263,14 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
             </span>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-black text-slate-900 tracking-tight">18</span>
-            <span className="text-xs font-mono text-slate-400 font-bold">/ 24 Seats</span>
+            <span className="text-3xl font-black text-slate-900 tracking-tight">
+              {systemStats ? systemStats.active_users : users.length}
+            </span>
+            <span className="text-xs font-mono text-slate-400 font-bold">tài khoản DB</span>
           </div>
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
-            <span>Marketing Managers</span>
-            <span className="text-emerald-700 font-bold">100% 2FA</span>
+            <span>Đồng bộ từ bảng users</span>
+            <span className="text-emerald-700 font-bold">Live SQL</span>
           </div>
         </div>
 
@@ -252,13 +283,16 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
             </span>
           </div>
           <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-black text-slate-900 tracking-tight">PostgreSQL 16</span>
+            <span className="text-2xl font-black text-slate-900 tracking-tight">
+              {systemStats ? systemStats.database_engine : 'Chưa kết nối'}
+            </span>
           </div>
           <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
-            <span className="flex items-center gap-1 text-emerald-600 font-bold">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" /> Connected
+            <span className={`flex items-center gap-1 font-bold ${systemStats ? 'text-emerald-600' : 'text-slate-400'}`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${systemStats ? 'bg-emerald-500' : 'bg-slate-400'}`} />
+              {systemStats ? 'Connected' : 'Pending'}
             </span>
-            <span>Latency: 22ms</span>
+            <span>{systemStats ? `Latency: ${systemStats.db_latency_ms}ms` : 'Latency: --'}</span>
           </div>
         </div>
 
@@ -441,112 +475,128 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
         <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-5">
           <div>
             <h3 className="font-bold text-base text-slate-900">
-              2. Quản Trị Khóa API & Kết Nối Kênh Phân Phối
+              2. Quản Trị Trạng Thái Khóa API & Kênh Phân Phối (Backend `.env`)
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
-              Các khóa kỹ thuật được mã hóa an toàn và tự động đồng bộ cùng hệ thống kiểm duyệt Compliance Guard.
+              Khóa API được lưu giữ hoàn toàn tại biến môi trường phía Backend. Frontend chỉ hiển thị trạng thái đã cấu hình (che bảo mật).
             </p>
           </div>
 
+          {keyConfigStatus && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs font-mono">
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-1">
+                <div className="text-slate-500">GEMINI_API_KEY</div>
+                <div className={`font-bold ${keyConfigStatus.gemini_api_key_configured ? 'text-emerald-700' : 'text-amber-600'}`}>
+                  {keyConfigStatus.gemini_api_key_configured ? `Đã cấu hình (${keyConfigStatus.gemini_api_key_masked})` : 'Chưa cấu hình'}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-1">
+                <div className="text-slate-500">CLOUDFLARE_API_TOKEN</div>
+                <div className={`font-bold ${keyConfigStatus.cloudflare_configured ? 'text-emerald-700' : 'text-slate-500'}`}>
+                  {keyConfigStatus.cloudflare_configured ? `Đã cấu hình (${keyConfigStatus.cloudflare_masked})` : 'Chưa cấu hình'}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-1">
+                <div className="text-slate-500">FB_PAGE_ID / ACCESS_TOKEN</div>
+                <div className={`font-bold ${keyConfigStatus.fb_configured ? 'text-emerald-700' : 'text-amber-600'}`}>
+                  {keyConfigStatus.fb_configured ? `Đã cấu hình (${keyConfigStatus.fb_page_id_masked})` : 'Chưa cấu hình (Simulated)'}
+                </div>
+              </div>
+              <div className="p-3 rounded-xl border border-slate-200 bg-slate-50 space-y-1">
+                <div className="text-slate-500">YT_CLIENT_SECRETS / TOKEN</div>
+                <div className={`font-bold ${keyConfigStatus.yt_configured ? 'text-emerald-700' : 'text-amber-600'}`}>
+                  {keyConfigStatus.yt_configured ? 'Đã cấu hình OAuth2' : 'Chưa cấu hình (Simulated)'}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {adminActionMsg && (
+            <div className={`p-3 rounded-xl text-xs font-semibold border ${adminActionMsg.type === 'err' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+              {adminActionMsg.text}
+            </div>
+          )}
+
           <form onSubmit={handleSaveKeys} className="space-y-4 max-w-2xl text-xs">
-            
-            {/* Gemini API Key */}
             <div className="space-y-1">
               <label className="font-bold text-slate-800 flex items-center gap-1.5">
                 <Cpu className="w-3.5 h-3.5 text-indigo-600" />
-                <span>Google Gemini 1.5 Pro API Key (AuraOmni Neural Engine)</span>
+                <span>Cập nhật GEMINI_API_KEY (Model: {keyConfigStatus?.llm_model || 'theo .env'})</span>
               </label>
-              <input 
+              <input
                 type="password"
                 value={geminiKey}
+                placeholder={keyConfigStatus?.gemini_api_key_configured ? `Đã cấu hình (${keyConfigStatus.gemini_api_key_masked}) — nhập để thay mới` : 'Chưa cấu hình GEMINI_API_KEY — dán khóa mới nếu cần'}
                 onChange={(e) => setGeminiKey(e.target.value)}
                 className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 focus:outline-none focus:border-indigo-500"
               />
-              <span className="text-[10px] text-slate-400 font-mono">Tự động xoay khóa định kỳ 30 ngày một lần</span>
             </div>
 
-            {/* Facebook Meta Page ID & Token */}
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
-                <label className="font-bold text-slate-800">Facebook Meta Page ID</label>
-                <input 
-                  type="text"
-                  value={fbPageId}
-                  onChange={(e) => setFbPageId(e.target.value)}
-                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 focus:outline-none focus:border-indigo-500"
-                />
+                <label className="font-bold text-slate-800">Hạn mức Ảnh AI / ngày</label>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-slate-700">
+                  MAX_DAILY_IMAGE_JOBS = {keyConfigStatus?.max_daily_image_jobs ?? '--'}
+                </div>
               </div>
-
               <div className="space-y-1">
-                <label className="font-bold text-slate-800">TikTok Marketing API Secret</label>
-                <input 
-                  type="password"
-                  value={tiktokSecret}
-                  onChange={(e) => setTiktokSecret(e.target.value)}
-                  className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 focus:outline-none focus:border-indigo-500"
-                />
+                <label className="font-bold text-slate-800">Hạn mức Video AI / ngày</label>
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-slate-700">
+                  MAX_DAILY_VIDEO_JOBS = {keyConfigStatus?.max_daily_video_jobs ?? '--'}
+                </div>
               </div>
-            </div>
-
-            <div className="space-y-1">
-              <label className="font-bold text-slate-800">Meta Graph API Long-Lived Token</label>
-              <textarea 
-                rows="2"
-                value={fbToken}
-                onChange={(e) => setFbToken(e.target.value)}
-                className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs text-slate-900 focus:outline-none focus:border-indigo-500"
-              />
             </div>
 
             <div className="pt-2 flex items-center justify-between">
-              <button 
+              <button
                 type="submit"
                 className="inline-flex items-center gap-1.5 bg-[#4F46E5] hover:bg-[#4338CA] text-white px-5 py-2.5 rounded-xl font-bold text-xs shadow-md shadow-indigo-500/20 transition active:scale-95"
               >
                 <Save className="w-3.5 h-3.5" />
-                <span>Lưu & Kiểm Tra Kết Nối</span>
+                <span>Cập nhật GEMINI_API_KEY (Admin)</span>
               </button>
 
               {apiKeySaved && (
                 <div className="text-emerald-700 font-bold flex items-center gap-1 text-xs">
-                  <Check className="w-4 h-4" /> Đã cập nhật thành công khóa API và xác thực token!
+                  <Check className="w-4 h-4" /> Đã cập nhật khóa backend an toàn!
                 </div>
               )}
             </div>
-
           </form>
         </div>
       )}
 
       {/* ------------------------------------------------------------ */}
-      {/* TAB 3: DATABASE & CACHE MONITORING                           */}
+      {/* TAB 3: DATABASE & STORAGE MONITORING (LIVE STATS ONLY)       */}
       {/* ------------------------------------------------------------ */}
       {activeTab === 'db' && (
         <div className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-6 space-y-4">
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">
             <div>
               <h3 className="font-bold text-base text-slate-900">
-                3. Trạng Thái Kết Nối Cơ Sở Dữ Liệu & Pool Tài Nguyên
+                3. Trạng Thái Cơ Sở Dữ Liệu Thực Tế
               </h3>
-              <p className="text-xs text-slate-500">Giám sát hiệu năng Postgres/SQLite và tình trạng bộ nhớ đệm redis.</p>
+              <p className="text-xs text-slate-500">Số liệu truy vấn trực tiếp từ `/api/stats` (PostgreSQL 16 hoặc SQLite fallback).</p>
             </div>
-            <span className="px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-mono font-bold text-xs">
-              Pool Healthy
+            <span className={`px-2.5 py-1 rounded-full font-mono font-bold text-xs ${systemStats ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'}`}>
+              {systemStats ? systemStats.system_health : 'Chưa kết nối'}
             </span>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs font-mono">
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-              <span className="text-slate-400 text-[10px] uppercase">URI KẾT NỐI CHÍNH</span>
-              <div className="font-bold text-slate-800 truncate">postgresql://aura_admin:***@localhost:5432/aura_db</div>
+              <span className="text-slate-400 text-[10px] uppercase">DATABASE ENGINE</span>
+              <div className="font-bold text-slate-800 truncate">{systemStats ? systemStats.database_engine : 'Chưa có dữ liệu'}</div>
             </div>
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-              <span className="text-slate-400 text-[10px] uppercase">ACTIVE CONNECTIONS</span>
-              <div className="font-bold text-emerald-600 text-base">15 / 100 Connections</div>
+              <span className="text-slate-400 text-[10px] uppercase">ĐỘ TRỄ TRUY VẤN</span>
+              <div className="font-bold text-emerald-600 text-base">{systemStats ? `${systemStats.db_latency_ms} ms` : 'Chưa có dữ liệu'}</div>
             </div>
             <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
-              <span className="text-slate-400 text-[10px] uppercase">CACHE HIT RATIO</span>
-              <div className="font-bold text-indigo-600 text-base">98.7% (Redis In-Memory)</div>
+              <span className="text-slate-400 text-[10px] uppercase">DỮ LIỆU HIỆN CÓ</span>
+              <div className="font-bold text-indigo-600 text-base">
+                {systemStats ? `${systemStats.campaigns_count} chiến dịch · ${systemStats.posts_count} bài viết` : 'Chưa có dữ liệu'}
+              </div>
             </div>
           </div>
         </div>
