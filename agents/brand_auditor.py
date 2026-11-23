@@ -30,6 +30,34 @@ NEGATION_PATTERNS = [
     r"(?<!\w)(?:không|chưa|chẳng|đâu\s+phải)(?:\s+(?:dám|hề|phải))?\s*$",
 ]
 
+# Cụm từ hướng dẫn sử dụng / ngữ cảnh hợp lệ (không phải tuyên bố so sánh nhất cho sản phẩm)
+BENIGN_USAGE_CONTEXT_PATTERNS = [
+    r"kết\s+quả\s+tốt\s+nhất\s+khi\s+(?:sử\s+dụng|dùng|kết\s+hợp|duy\s+trì)",
+    r"hiệu\s+quả\s+tốt\s+nhất\s+khi\s+(?:sử\s+dụng|dùng)",
+]
+
+# Quy tắc cấu trúc bổ sung (Layer 1 nâng cao — phát hiện vi phạm ngữ nghĩa không cần LLM)
+STRUCTURAL_COMPLIANCE_RULES = [
+    (
+        "Điều 8 Khoản 11 Luật Quảng cáo",
+        "So sánh phóng đại chưa có kiểm chứng",
+        r"(?:hiệu\s+quả\s+gấp\s+\d+\s+lần|tốt\s+hơn\s+\d+%|vượt\s+trội\s+hơn\s+tất\s+cả)",
+        "Loại bỏ so sánh tuyệt đối hoặc dẫn chiếu kiểm nghiệm hợp lệ cho sản phẩm nội bộ.",
+    ),
+    (
+        "Điều 8 Luật Quảng cáo / Policy Mỹ phẩm",
+        "Cam kết công dụng tức thì hoặc thiếu thực tế",
+        r"(?:trắng\s+(?:sáng\s+)?(?:(?:rõ\s+rệt|tức\s+thì)\s+)?(?:sau\s+\d+\s*(?:giờ|h)\b|tức\s+thì)|xóa\s+nhăn\s+hoàn\s+toàn|căng\s+da\s+[^\n.]{0,30}tức\s+thì|phục\s+hồi\s+da\s+như\s+mới\s+sau\s+\d+\s*(?:giờ|h)|bảo\s+vệ\s+100%|giảm\s+\d+%\s+nếp\s+nhăn\s+sau\s+[1-7]\s+ngày)",
+        "Điều chỉnh thành hiệu quả thực tế theo liệu trình (ví dụ 'hỗ trợ cải thiện sau 4-6 tuần').",
+    ),
+    (
+        "Khoản 3 Điều 22 Luật Quảng cáo",
+        "Thiếu nhãn tài trợ / quảng cáo minh bạch",
+        r"(?:\[không\s+ghi\s+nhãn\]|không\s+phải\s+quảng\s+cáo)",
+        "Gắn nhãn minh bạch như #QuảngCáo hoặc '*Nội dung được tài trợ bởi...'.",
+    ),
+]
+
 
 class BrandComplianceAuditorAgent(BaseAgent):
     def __init__(self, llm_client):
@@ -39,11 +67,16 @@ class BrandComplianceAuditorAgent(BaseAgent):
             system_prompt_path="prompts/agent3_system.txt"
         )
 
-    def _layer1_regex_scan(self, text: str, forbidden_str: Any) -> List[Dict[str, Any]]:
+    def _layer1_regex_scan(
+        self,
+        text: str,
+        forbidden_str: Any,
+        include_structural_rules: bool = True,
+    ) -> List[Dict[str, Any]]:
         """
-        Lớp 1: Quét regex từ cấm có nhận thức ngữ cảnh phủ định sơ bộ.
+        Lớp 1: Quét regex từ cấm kèm ngữ cảnh phủ định/hướng dẫn sử dụng và các mẫu cấu trúc phóng đại.
         """
-        if not forbidden_str or not text:
+        if not text:
             return []
 
         # Tách danh sách từ cấm (hỗ trợ cả chuỗi hoặc list)
@@ -54,19 +87,22 @@ class BrandComplianceAuditorAgent(BaseAgent):
             forbidden_list = [w.strip() for w in raw_words if w.strip()]
 
         violations = []
+        seen_spans = set()
         for word in forbidden_list:
             # Tìm kiếm không phân biệt hoa thường theo ranh giới từ.
             # Dùng lookaround thay cho \b vì \b không khớp khi từ cấm kết thúc bằng ký tự
             # không phải chữ (vd: "cam kết 100%" → sau '%' không có ranh giới \b).
             pattern = re.compile(rf"(?<!\w){re.escape(word)}(?!\w)", re.IGNORECASE)
             for match in pattern.finditer(text):
-                start = max(0, match.start() - 30)
-                end = min(len(text), match.end() + 30)
+                start = max(0, match.start() - 35)
+                end = min(len(text), match.end() + 45)
                 surrounding = text[start:end]
 
-                # Kiểm tra xem có nằm ngay sau câu phủ định không
+                # Kiểm tra xem có nằm ngay sau câu phủ định hoặc trong cụm hướng dẫn sử dụng hợp lệ không
                 is_negated = any(re.search(neg, text[start:match.start()], re.IGNORECASE) for neg in NEGATION_PATTERNS)
-                if not is_negated:
+                is_benign_usage = any(re.search(pat, surrounding, re.IGNORECASE) for pat in BENIGN_USAGE_CONTEXT_PATTERNS)
+                if not is_negated and not is_benign_usage:
+                    seen_spans.add((match.start(), match.end()))
                     violations.append({
                         "layer": "Layer 1: Rule-based Regex",
                         "article_code": "Nội quy Thương hiệu",
@@ -75,6 +111,41 @@ class BrandComplianceAuditorAgent(BaseAgent):
                         "suggested_fix": f"Thay thế hoặc loại bỏ từ '{word}' bằng cách diễn đạt khách quan.",
                         "surrounding_context": surrounding.strip()
                     })
+
+        if include_structural_rules:
+            for article_code, vtype, regex_pat, fix_hint in STRUCTURAL_COMPLIANCE_RULES:
+                for match in re.finditer(regex_pat, text, re.IGNORECASE):
+                    start = max(0, match.start() - 25)
+                    end = min(len(text), match.end() + 35)
+                    if any(s[0] <= match.start() < s[1] for s in seen_spans):
+                        continue
+                    is_negated = any(re.search(neg, text[start:match.start()], re.IGNORECASE) for neg in NEGATION_PATTERNS)
+                    if is_negated:
+                        continue
+                    seen_spans.add((match.start(), match.end()))
+                    violations.append({
+                        "layer": "Layer 1: Structural Compliance",
+                        "article_code": article_code,
+                        "violation_type": vtype,
+                        "offending_text": match.group(0),
+                        "suggested_fix": fix_hint,
+                        "surrounding_context": text[start:end].strip(),
+                    })
+
+            # Riêng trường hợp nhận tài trợ ("được tài trợ") nhưng thiếu nhãn công bố
+            lower_t = text.lower()
+            if "được tài trợ" in lower_t and not any(
+                lbl in lower_t for lbl in ("#quảngcáo", "#quangcao", "#ad", "#sponsored", "được tài trợ bởi", "quảng cáo được tài trợ")
+            ):
+                violations.append({
+                    "layer": "Layer 1: Structural Compliance",
+                    "article_code": "Khoản 3 Điều 22 Luật Quảng cáo",
+                    "violation_type": "Nhận tài trợ nhưng thiếu nhãn quảng cáo công khai",
+                    "offending_text": "được tài trợ",
+                    "suggested_fix": "Bổ sung rõ '#QuảngCáo' hoặc 'Nội dung được tài trợ bởi <Thương hiệu>'.",
+                    "surrounding_context": text[:80].strip(),
+                })
+
         return violations
 
     def audit_single_post(
@@ -143,30 +214,41 @@ class BrandComplianceAuditorAgent(BaseAgent):
             "}"
         )
 
+        # Điểm sàn bắt buộc dựa trên Layer 1 Regex & Structural Compliance
+        l1_floor_score = max(20.0, 100.0 - 25.0 * len(l1_violations))
+
         try:
             resp = self.llm_client.generate(prompt=prompt, system_instruction=self.system_prompt)
-            if isinstance(resp, dict):
+            # Chỉ tin cậy điểm LLM nếu phản hồi đúng schema single-post (tránh mock demo schema khác ghi đè)
+            if isinstance(resp, dict) and "compliance_score" in resp:
                 comp = float(resp.get("compliance_score", 100))
                 qual = float(resp.get("quality_score", 85))
-                violations = resp.get("violations", [])
+                llm_violations = resp.get("violations") or []
+                if not isinstance(llm_violations, list):
+                    llm_violations = []
+                # Hợp nhất: không bao giờ bỏ sót vi phạm Layer 1 nếu LLM bỏ qua
+                merged_violations = list(llm_violations)
+                existing_texts = {str(v.get("offending_text", "")).lower() for v in merged_violations if isinstance(v, dict)}
+                for v1 in l1_violations:
+                    if str(v1.get("offending_text", "")).lower() not in existing_texts:
+                        merged_violations.append(v1)
+                final_comp = min(max(0.0, min(100.0, comp)), l1_floor_score) if l1_violations else max(0.0, min(100.0, comp))
                 suggestions = resp.get("suggestions", "")
                 return {
-                    "compliance_score": max(0.0, min(100.0, comp)),
+                    "compliance_score": final_comp,
                     "quality_score": max(0.0, min(100.0, qual)),
-                    "violations": violations,
+                    "violations": merged_violations,
                     "suggestions": suggestions
                 }
         except Exception as e:
             logger.warning(f"Lỗi khi gọi LLM Contextual Judge: {e}")
 
-        # Fallback tính điểm dựa trên Layer 1
-        comp_score = 100.0 - (len(l1_violations) * 25.0)
-        comp_score = max(20.0, comp_score)
+        # Fallback tính điểm dựa trên Layer 1 + Legal RAG (khi thiếu key / 429 / timeout)
         return {
-            "compliance_score": comp_score,
+            "compliance_score": l1_floor_score,
             "quality_score": 85.0,
             "violations": l1_violations,
-            "suggestions": "Cần rà soát và loại bỏ các từ ngữ tuyệt đối hóa." if l1_violations else "Bài viết đạt tiêu chuẩn tuân thủ."
+            "suggestions": "Cần rà soát và loại bỏ các từ ngữ/khẳng định vi phạm Layer 1." if l1_violations else "Bài viết đạt tiêu chuẩn tuân thủ."
         }
 
     def build_user_prompt(self, input_data: Dict[str, Any]) -> str:
