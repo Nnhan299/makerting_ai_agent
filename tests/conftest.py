@@ -10,9 +10,13 @@ from fastapi.testclient import TestClient
 # Thêm thư mục gốc vào PYTHONPATH
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-# Đảm bảo môi trường kiểm thử chạy nhanh, độc lập mạng
+# Đảm bảo môi trường kiểm thử chạy nhanh, độc lập mạng (không gọi provider tính phí/live trừ khi có cờ)
 os.environ["TESTING"] = "1"
-os.environ["GEMINI_API_KEY"] = ""
+if os.getenv("RUN_LIVE_PROVIDER_TESTS") != "1":
+    os.environ["GEMINI_API_KEY"] = ""
+    os.environ["OPENAI_API_KEY"] = ""
+    os.environ["CLOUDFLARE_ACCOUNT_ID"] = ""
+    os.environ["CLOUDFLARE_API_TOKEN"] = ""
 
 from api_server import app
 from database.connection import get_connection
