@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
+import CampaignBuilderModal from '../components/CampaignBuilderModal';
 import { 
   Plus, 
   Search, 
@@ -21,14 +22,37 @@ import {
   X
 } from 'lucide-react';
 
-export default function Campaigns({ campaigns, setCampaigns, onSelectCampaign, onNavigateToStudio, onNavigateToCalendar, onApiCreate, onApiDelete, onApiUpdate }) {
+export default function Campaigns({
+  campaigns,
+  setCampaigns,
+  currentUser = null,
+  linkedMarketReportId = null,
+  onClearLinkedMarketReport = null,
+  onRefreshCampaigns = null,
+  onSelectCampaign,
+  onNavigateToStudio,
+  onNavigateToCalendar,
+  onApiCreate,
+  onApiDelete,
+  onApiUpdate,
+}) {
   const [filter, setFilter] = useState('All');
   const [searchTerm, setSearchTerm] = useState('');
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [showBuilderModal, setShowBuilderModal] = useState(false);
+  const [builderCampaign, setBuilderCampaign] = useState(null);
   const [showEditModal, setShowEditModal] = useState(false);
   const [editingCamp, setEditingCamp] = useState(null);
   const [selectedCampId, setSelectedCampId] = useState(null);
   const [toast, setToast] = useState(null);
+
+  // Tự mở Campaign Builder 9 bước khi chuyển từ Market Analysis (Phase 3A -> 3B)
+  useEffect(() => {
+    if (linkedMarketReportId) {
+      setBuilderCampaign(null);
+      setShowBuilderModal(true);
+    }
+  }, [linkedMarketReportId]);
 
   // Form state for creating new campaign
   const [newCamp, setNewCamp] = useState({
@@ -202,11 +226,19 @@ export default function Campaigns({ campaigns, setCampaigns, onSelectCampaign, o
           </div>
 
           <button 
-            onClick={() => setShowCreateModal(true)}
+            onClick={() => { setBuilderCampaign(null); setShowBuilderModal(true); }}
             className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-xs transition active:scale-95 cursor-pointer"
           >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Campaign Builder (9 bước)</span>
+          </button>
+
+          <button 
+            onClick={() => setShowCreateModal(true)}
+            className="inline-flex items-center gap-1.5 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 px-3 py-1.5 rounded-lg font-semibold text-xs shadow-2xs transition cursor-pointer"
+          >
             <Plus className="w-3.5 h-3.5" />
-            <span>Tạo Chiến dịch mới</span>
+            <span>Tạo nhanh</span>
           </button>
         </div>
       </div>
@@ -250,16 +282,20 @@ export default function Campaigns({ campaigns, setCampaigns, onSelectCampaign, o
           })}
         </div>
 
-        {/* Quick Metrics Ribbon */}
+        {/* Dynamic Quick Metrics Ribbon (Calculated from Real Campaigns) */}
         <div className="flex items-center gap-5 text-xs px-2 font-sans">
           <div className="flex items-center gap-1.5">
-            <span className="text-slate-400 font-bold uppercase text-[10px] tracking-wider">Q4 AD SPEND:</span>
-            <span className="font-mono font-bold text-slate-800">$42,800 USD</span>
+            <span className="text-slate-400 font-bold uppercase text-[10px] tracking-wider">TỔNG CHIẾN DỊCH:</span>
+            <span className="font-mono font-bold text-slate-800">{campaigns.length > 0 ? campaigns.length : 'Chưa có dữ liệu'}</span>
           </div>
           <span className="w-1 h-1 rounded-full bg-slate-300" />
           <div className="flex items-center gap-1.5">
-            <span className="text-slate-400 font-bold uppercase text-[10px] tracking-wider">COMPLIANCE RATE:</span>
-            <span className="font-mono font-bold text-emerald-600">98.4%</span>
+            <span className="text-slate-400 font-bold uppercase text-[10px] tracking-wider">COMPLIANCE TB:</span>
+            {(() => {
+              const rated = campaigns.filter(c => c.compliance_rate != null);
+              const avg = rated.length > 0 ? (rated.reduce((s, c) => s + Number(c.compliance_rate), 0) / rated.length).toFixed(1) + '%' : 'Chưa có dữ liệu';
+              return <span className="font-mono font-bold text-emerald-600">{avg}</span>;
+            })()}
           </div>
         </div>
       </div>
@@ -282,7 +318,13 @@ export default function Campaigns({ campaigns, setCampaigns, onSelectCampaign, o
             </div>
 
             {/* Action Buttons */}
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
+              <button 
+                onClick={() => { setBuilderCampaign(activeCampaign); setShowBuilderModal(true); }}
+                className="px-3 py-1.5 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 font-semibold text-xs flex items-center gap-1.5 border border-indigo-200 transition cursor-pointer"
+              >
+                <Layers className="w-3 h-3" /> Strategy Builder (9 bước)
+              </button>
               <button 
                 onClick={(e) => handleEditOpen(activeCampaign, e)}
                 className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 text-slate-700 font-semibold text-xs flex items-center gap-1.5 border border-slate-200 transition cursor-pointer"
@@ -358,28 +400,35 @@ export default function Campaigns({ campaigns, setCampaigns, onSelectCampaign, o
                 </div>
               </div>
 
-              {/* Channel Allocation & Post Progress Bar */}
+              {/* Channel Allocation & Real Post Progress Bar */}
               <div className="p-3.5 rounded-xl bg-white border border-slate-200/80 shadow-2xs space-y-2.5">
                 <div className="flex items-center justify-between text-xs">
                   <div className="flex items-center gap-2">
                     <span className="font-bold text-slate-900 uppercase text-[11px] tracking-wider">TIẾN ĐỘ SÁNG TẠO NỘI DUNG</span>
                     <span className="px-2 py-0.5 rounded-full bg-[#E2DFFF] text-[#0F0069] text-[10px] font-mono font-bold">
-                      {activeCampaign.posts_count || 12} / {activeCampaign.posts_count || 12} Posts Generated
+                      {activeCampaign.posts_count ?? 0} Bài viết trong DB
                     </span>
                   </div>
-                  <span className="font-mono text-[11px] font-bold text-emerald-600">100% Pipeline Synthesis</span>
+                  <span className="font-mono text-[11px] font-bold text-emerald-600">
+                    {activeCampaign.approved_posts_count ?? 0} Đã duyệt/Đăng
+                  </span>
                 </div>
 
-                {/* Tri-colored Progress Bar */}
-                <div className="h-2.5 w-full bg-[#E2E7FF] rounded-full overflow-hidden flex">
-                  <div className="bg-[#006C49] h-full" style={{ width: '55%' }} />
-                  <div className="bg-[#3525CD] h-full" style={{ width: '30%' }} />
-                  <div className="bg-[#4CD7F6] h-full" style={{ width: '15%' }} />
-                </div>
+                {/* Real Progress Bar */}
+                {(() => {
+                  const tot = activeCampaign.posts_count || 0;
+                  const appv = activeCampaign.approved_posts_count || 0;
+                  const pct = tot > 0 ? Math.round((appv / tot) * 100) : 0;
+                  return (
+                    <div className="h-2.5 w-full bg-[#E2E7FF] rounded-full overflow-hidden flex">
+                      <div className="bg-[#006C49] h-full transition-all" style={{ width: `${pct}%` }} />
+                    </div>
+                  );
+                })()}
 
                 <div className="flex items-center justify-between text-[11px] pt-1 text-slate-600 font-mono">
                   <div className="flex items-center gap-3">
-                    {(activeCampaign.channels || ['TikTok', 'Instagram', 'Facebook']).slice(0, 3).map((ch, i) => (
+                    {(activeCampaign.channels || []).slice(0, 3).map((ch, i) => (
                       <span key={ch} className="flex items-center gap-1">
                         <span className={`w-2 h-2 rounded-full ${i === 0 ? 'bg-[#006C49]' : i === 1 ? 'bg-[#3525CD]' : 'bg-[#4CD7F6]'}`} />
                         {ch}
@@ -396,57 +445,26 @@ export default function Campaigns({ campaigns, setCampaigns, onSelectCampaign, o
               </div>
             </div>
 
-            {/* Right 5 Cols: Creative Visual Matrix Preview */}
+            {/* Right 5 Cols: Real Campaign Summary Cards (No static ROAS/Unsplash placeholders) */}
             <div className="lg:col-span-5 grid grid-cols-2 gap-3.5">
-              
-              {/* Asset Card 1 */}
-              <div className="rounded-xl overflow-hidden bg-slate-900 border border-slate-200 relative group aspect-3/4 flex flex-col justify-end p-3.5 text-white shadow-xs">
-                <img 
-                  src="https://images.unsplash.com/photo-1620916566398-39f1143ab7be?w=600&auto=format&fit=crop&q=80" 
-                  alt="TikTok Creative"
-                  className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500 opacity-80" 
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-900/40 to-transparent" />
-                <div className="relative z-10 space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="px-2 py-0.5 rounded-full bg-white/80 backdrop-blur-md text-slate-900 text-[10px] font-mono font-bold">
-                      {(activeCampaign.channels || ['TikTok'])[0]} #01
-                    </span>
-                    <span className="text-[10px] font-mono text-emerald-400 font-bold">✔ Approved</span>
-                  </div>
-                  <div className="text-xs font-bold leading-tight line-clamp-2">
-                    7s Hook: Da ẩm mọng như pha lê chỉ sau 1 đêm
-                  </div>
-                  <div className="text-[10px] font-mono text-cyan-300">
-                    ROAS Dự phóng: 3.4x
-                  </div>
+              <div className="rounded-xl bg-slate-900 border border-slate-200 p-4 text-white flex flex-col justify-between aspect-3/4">
+                <span className="text-[10px] font-mono text-indigo-300 uppercase">Sản phẩm</span>
+                <div className="space-y-1">
+                  <div className="text-sm font-bold leading-snug">{activeCampaign.product_name || 'Chưa cấu hình'}</div>
+                  <div className="text-[11px] text-slate-300">Kênh: {(activeCampaign.channels || []).join(', ') || 'Chưa chọn'}</div>
                 </div>
+                <span className="text-[10px] font-mono text-emerald-400">{activeCampaign.posts_count ?? 0} bài viết đã lưu</span>
               </div>
 
-              {/* Asset Card 2 */}
-              <div className="rounded-xl overflow-hidden bg-slate-900 border border-slate-200 relative group aspect-3/4 flex flex-col justify-end p-3.5 text-white shadow-xs">
-                <img 
-                  src="https://images.unsplash.com/photo-1556228720-195a672e8a03?w=600&auto=format&fit=crop&q=80" 
-                  alt="Reels Creative"
-                  className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition duration-500 opacity-80" 
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-900/40 to-transparent" />
-                <div className="relative z-10 space-y-1">
-                  <div className="flex items-center justify-between">
-                    <span className="px-2 py-0.5 rounded-full bg-white/80 backdrop-blur-md text-slate-900 text-[10px] font-mono font-bold">
-                      {(activeCampaign.channels || ['TikTok', 'Instagram'])[1] || 'Instagram'} #02
-                    </span>
-                    <span className="text-[10px] font-mono text-emerald-400 font-bold">✔ Approved</span>
-                  </div>
-                  <div className="text-xs font-bold leading-tight line-clamp-2">
-                    Carousel: 4 Bước phục hồi màng ẩm chuyên sâu
-                  </div>
-                  <div className="text-[10px] font-mono text-indigo-300">
-                    Compliance: {activeCampaign.compliance_rate || 98}/100
-                  </div>
+              <div className="rounded-xl bg-indigo-950 border border-slate-200 p-4 text-white flex flex-col justify-between aspect-3/4">
+                <span className="text-[10px] font-mono text-cyan-300 uppercase">Tuân thủ Thương hiệu</span>
+                <div className="text-2xl font-black font-mono">
+                  {activeCampaign.compliance_rate != null ? `${activeCampaign.compliance_rate}/100` : 'Chưa chấm'}
+                </div>
+                <div className="text-[11px] text-slate-300">
+                  Ngân sách: {activeCampaign.budget || 'Chưa nhập'}
                 </div>
               </div>
-
             </div>
 
           </div>
@@ -726,6 +744,22 @@ export default function Campaigns({ campaigns, setCampaigns, onSelectCampaign, o
           </div>
         </div>
       )}
+
+      {/* PHASE 3B: CAMPAIGN BUILDER MODAL (9 BƯỚC + AI PLAN + XÁC NHẬN) */}
+      <CampaignBuilderModal
+        isOpen={showBuilderModal}
+        onClose={() => {
+          setShowBuilderModal(false);
+          if (onClearLinkedMarketReport) onClearLinkedMarketReport();
+        }}
+        existingCampaign={builderCampaign}
+        initialMarketReportId={linkedMarketReportId}
+        currentUser={currentUser}
+        onCampaignSaved={async () => {
+          if (onRefreshCampaigns) await onRefreshCampaigns();
+        }}
+        onNavigateToStudio={onNavigateToStudio}
+      />
     </div>
   );
 }
