@@ -4,14 +4,25 @@
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api';
 
+export function getAuthHeaders(extra = {}) {
+  const headers = { ...extra };
+  try {
+    const token = localStorage.getItem('aura_token');
+    if (token && token !== 'demo_token') {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+  } catch (e) {}
+  return headers;
+}
+
 export async function fetchHealth() {
   try {
-    const res = await fetch(`${API_BASE}/health`);
+    const res = await fetch(`${API_BASE}/health`, { credentials: 'include' });
     if (!res.ok) throw new Error('API error');
     return await res.json();
   } catch (err) {
-    console.warn('API /health fallback:', err);
-    return { status: 'healthy', db_type: 'postgres', latency_ms: 22, engine: 'PostgreSQL 16' };
+    console.warn('API /health error:', err);
+    return { status: 'offline', db_type: 'unknown', latency_ms: null, engine: 'Không kết nối được Backend' };
   }
 }
 
@@ -158,25 +169,31 @@ export async function createUserApi(userData) {
   try {
     const res = await fetch(`${API_BASE}/users`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(userData)
     });
-    return await res.json();
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
   } catch (err) {
     console.error('API create user error:', err);
-    return null;
+    return { error: true, detail: err.message };
   }
 }
 
-export async function deleteUserApi(userId) {
+export async function deleteUserApi(userId, userRole = '') {
   try {
+    const extra = userRole ? { 'X-User-Role': userRole } : {};
     const res = await fetch(`${API_BASE}/users/${userId}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      credentials: 'include',
+      headers: getAuthHeaders(extra),
     });
-    return await res.json();
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
   } catch (err) {
     console.error('API delete user error:', err);
-    return null;
+    return { error: true, detail: err.message };
   }
 }
 
@@ -191,15 +208,16 @@ export async function fetchStats() {
   }
 }
 
-export async function loginApi(username, password) {
+export async function loginApi(username, password, rememberMe = false) {
   const res = await fetch(`${API_BASE}/auth/login`, {
     method: 'POST',
+    credentials: 'include',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password })
+    body: JSON.stringify({ username, password, remember_me: rememberMe })
   });
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
-    throw new Error(errData.detail || 'Đăng nhập không thành công');
+    throw new Error(_extractErrorText(errData.detail, 'Đăng nhập không thành công'));
   }
   return await res.json();
 }
@@ -576,35 +594,186 @@ export async function createPartnerApi(data) {
   }
 }
 
-export async function saveApiKeysApi(keys) {
+export async function fetchApiKeysConfig() {
   try {
-    const res = await fetch(`${API_BASE}/config/api-keys`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(keys)
-    });
+    const res = await fetch(`${API_BASE}/config/api-keys`);
     return res.ok ? await res.json() : null;
   } catch (err) {
-    return { success: true };
+    return null;
   }
 }
 
-export async function clearCacheApi() {
+export async function saveApiKeysApi(keys, userRole = '') {
   try {
-    const res = await fetch(`${API_BASE}/admin/clear-cache`, { method: 'POST' });
-    return res.ok ? await res.json() : null;
+    const extra = { 'Content-Type': 'application/json' };
+    if (userRole) extra['X-User-Role'] = userRole;
+    const payload = {
+      gemini_api_key: keys.gemini_api_key || keys.gemini_key || undefined,
+      tiktok_secret: keys.tiktok_secret || keys.tiktok_key || undefined,
+      meta_token: keys.meta_token || undefined,
+    };
+    const res = await fetch(`${API_BASE}/config/api-keys`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAuthHeaders(extra),
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
   } catch (err) {
-    return { success: true };
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function clearCacheApi(userRole = '') {
+  try {
+    const extra = userRole ? { 'X-User-Role': userRole } : {};
+    const res = await fetch(`${API_BASE}/admin/clear-cache`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAuthHeaders(extra),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
   }
 }
 
 // ── v3 API Functions ─────────────────────────────────────────────────────────
 
-export async function fetchPublishedMetrics() {
+export async function generatePostImage(postId, title = null) {
   try {
-    const res = await fetch(`${API_BASE}/published-metrics`);
+    const res = await fetch(`${API_BASE}/posts/${postId}/generate-image`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title })
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+function _extractErrorText(detail, fallback) {
+  if (!detail) return fallback;
+  if (typeof detail === 'string') return detail;
+  if (typeof detail === 'object') {
+    return detail.message || detail.error || JSON.stringify(detail);
+  }
+  return String(detail);
+}
+
+export async function uploadProductMedia(file, campaignId = null, assetType = 'product_raw', rightsConfirmed = false) {
+  try {
+    const formData = new FormData();
+    formData.append('file', file);
+    if (campaignId) formData.append('campaign_id', campaignId);
+    formData.append('asset_type', assetType);
+    formData.append('rights_confirmed', rightsConfirmed ? 'true' : 'false');
+    const res = await fetch(`${API_BASE}/media/upload-product`, {
+      method: 'POST',
+      body: formData
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`), rawDetail: data.detail };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function generateImageVariants(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/images/generate-variants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok
+      ? data
+      : {
+          error: true,
+          status: res.status,
+          detail: _extractErrorText(data.detail, `HTTP ${res.status}`),
+          rawDetail: data.detail
+        };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function aiPromptAssist(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/images/ai-prompt-assist`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+export async function getImageStyles() {
+  try {
+    const res = await fetch(`${API_BASE}/images/styles`);
+    return res.ok ? await res.json() : { styles: [], aspect_ratios: [], industries: [], objectives: [], characters: [], compositions: [] };
+  } catch (err) {
+    return { styles: [], aspect_ratios: [], industries: [], objectives: [], characters: [], compositions: [] };
+  }
+}
+
+export async function getImageProviderStatus() {
+  try {
+    const res = await fetch(`${API_BASE}/images/providers/status`);
+    return res.ok ? await res.json() : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+export async function getImageJobs(params = {}) {
+  try {
+    const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ''));
+    const qs = new URLSearchParams(clean).toString();
+    const res = await fetch(`${API_BASE}/images/jobs${qs ? `?${qs}` : ''}`);
     return res.ok ? await res.json() : [];
-  } catch (err) { return []; }
+  } catch (err) {
+    return [];
+  }
+}
+
+export async function cancelImageJob(jobId) {
+  try {
+    const res = await fetch(`${API_BASE}/images/jobs/${jobId}/cancel`, { method: 'POST' });
+    return res.ok ? await res.json() : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+export async function getMediaAssets(params = {}) {
+  try {
+    const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ''));
+    const qs = new URLSearchParams(clean).toString();
+    const res = await fetch(`${API_BASE}/media/assets${qs ? `?${qs}` : ''}`, {
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    });
+    return res.ok ? await res.json() : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+export async function generatePostScript(postId) {
+  try {
+    const res = await fetch(`${API_BASE}/posts/${postId}/generate-script`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: data.detail || `HTTP ${res.status}` };
+  } catch (err) {
+    return { error: true, detail: err.message || 'Không kết nối được backend.' };
+  }
 }
 
 export async function generatePostVideo(postId, scenes = [], baseText = null) {
@@ -612,11 +781,107 @@ export async function generatePostVideo(postId, scenes = [], baseText = null) {
     const res = await fetch(`${API_BASE}/posts/${postId}/generate-video`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      // Khớp GenerateVideoRequest (api_server.py): script_scenes + base_text
       body: JSON.stringify({ script_scenes: scenes.length ? scenes : null, base_text: baseText })
     });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message || 'Không kết nối được backend.' };
+  }
+}
+
+export async function getVideoTemplatesAndStatus() {
+  try {
+    const res = await fetch(`${API_BASE}/videos/templates`);
     return res.ok ? await res.json() : null;
-  } catch (err) { return null; }
+  } catch {
+    return null;
+  }
+}
+
+export async function generateVideoScriptV31(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/videos/script`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function generateVideoSceneVisuals(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/videos/scenes/generate-visual`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function uploadVideoStudioMedia(file, mediaKind = 'scene_media', campaignId = null, rightsConfirmed = true) {
+  try {
+    const formData = new FormData();
+    formData.append('file', file);
+    formData.append('media_kind', mediaKind);
+    if (campaignId) formData.append('campaign_id', campaignId);
+    formData.append('rights_confirmed', rightsConfirmed ? 'true' : 'false');
+    const res = await fetch(`${API_BASE}/videos/upload-media`, {
+      method: 'POST',
+      body: formData
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function assembleVideoV31(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/videos/assemble`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`), rawDetail: data.detail };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function generateVideoAiClip2B(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/videos/ai-clip`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`), rawDetail: data.detail };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function getVideoJobs(params = {}) {
+  try {
+    const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ''));
+    const qs = new URLSearchParams(clean).toString();
+    const res = await fetch(`${API_BASE}/videos/jobs${qs ? `?${qs}` : ''}`);
+    return res.ok ? await res.json() : [];
+  } catch {
+    return [];
+  }
 }
 
 export async function auditKocVideo(formData) {
@@ -625,8 +890,9 @@ export async function auditKocVideo(formData) {
       method: 'POST',
       body: formData
     });
-    return res.ok ? await res.json() : null;
-  } catch (err) { return null; }
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
 }
 
 export async function publishPostNow(postId) {
@@ -658,14 +924,36 @@ export async function submitPostFeedback(postId, data) {
   } catch (err) { return null; }
 }
 
-export async function fetchBrandMemory(brandId = null) {
+export async function fetchBrandMemory(brandId = null, filters = {}) {
   try {
-    const url = brandId
-      ? `${API_BASE}/brand-memory?brand_id=${brandId}`
-      : `${API_BASE}/brand-memory`;
+    const params = new URLSearchParams();
+    if (brandId) params.set('brand_id', brandId);
+    if (filters.q) params.set('q', filters.q);
+    if (filters.memory_type && filters.memory_type !== 'all') params.set('memory_type', filters.memory_type);
+    if (filters.channel && filters.channel !== 'all') params.set('channel', filters.channel);
+    if (filters.top_k) params.set('top_k', String(filters.top_k));
+    const qs = params.toString();
+    const url = qs ? `${API_BASE}/brand-memory?${qs}` : `${API_BASE}/brand-memory`;
     const res = await fetch(url);
     return res.ok ? await res.json() : [];
   } catch (err) { return []; }
+}
+
+export async function deleteBrandMemory(memoryId, userRole = '') {
+  try {
+    const extra = userRole ? { 'X-User-Role': userRole } : {};
+    const res = await fetch(`${API_BASE}/brand-memory/${memoryId}`, {
+      method: 'DELETE',
+      credentials: 'include',
+      headers: getAuthHeaders(extra),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok
+      ? { success: true, ...data }
+      : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
 }
 
 export async function fetchVideoAuditReport(reportId) {
@@ -674,5 +962,283 @@ export async function fetchVideoAuditReport(reportId) {
     return res.ok ? await res.json() : null;
   } catch (err) { return null; }
 }
+
+// ============================================================
+// === PHASE 3A: MARKET ANALYSIS 360° (16 MỤC CÓ NGUỒN) ===
+// ============================================================
+
+export async function getMarketResearchProviders() {
+  try {
+    const res = await fetch(`${API_BASE}/market-reports/providers`);
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function listMarketReports(campaignId = null, status = null) {
+  try {
+    const params = new URLSearchParams();
+    if (campaignId) params.set('campaign_id', String(campaignId));
+    if (status) params.set('status', status);
+    const qs = params.toString();
+    const res = await fetch(qs ? `${API_BASE}/market-reports?${qs}` : `${API_BASE}/market-reports`);
+    return res.ok ? await res.json() : [];
+  } catch (err) { return []; }
+}
+
+export async function getMarketReport(reportId) {
+  try {
+    const res = await fetch(`${API_BASE}/market-reports/${reportId}`);
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function saveMarketReportDraft(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/market-reports/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function uploadMarketResearchDoc(file) {
+  const formData = new FormData();
+  formData.append('file', file);
+  try {
+    const res = await fetch(`${API_BASE}/market-reports/upload-doc`, {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function analyzeMarketReportV31(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/market-reports/analyze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function deleteMarketReportApi(reportId) {
+  try {
+    const res = await fetch(`${API_BASE}/market-reports/${reportId}`, { method: 'DELETE' });
+    return res.ok;
+  } catch (err) { return false; }
+}
+
+// ============================================================
+// === PHASE 3B: CAMPAIGN BUILDER (9 BƯỚC) & AI PLANNER ===
+// ============================================================
+
+export async function getCampaignBuilderMetadata() {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/builder/metadata`);
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function suggestCampaignContentMix(objectives) {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/builder/suggest-mix`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ objectives }),
+    });
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function createCampaignFromBuilder(payload) {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/builder/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`), rawDetail: data.detail };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function getCampaignStrategy(campaignId) {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy`);
+    return res.ok ? await res.json() : null;
+  } catch (err) { return null; }
+}
+
+export async function saveCampaignStrategyDraft(campaignId, payload) {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy/draft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`), rawDetail: data.detail };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function generateCampaignAiPlan(campaignId, payload) {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy/plan`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`), rawDetail: data.detail };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function confirmCampaignStrategy(campaignId, payload) {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy/confirm`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function runCampaignPipeline(campaignId, brandRuleId = 1, numPosts = 5) {
+  try {
+    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/run-pipeline`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ brand_rule_id: brandRuleId, num_posts: numPosts, run_async: false }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+// ============================================================
+// === PHASE 4: REAL ANALYTICS & PERFORMANCE CONTROL ===
+// ============================================================
+
+export async function fetchAnalyticsDashboard(filters = {}) {
+  try {
+    const params = new URLSearchParams();
+    Object.entries(filters || {}).forEach(([k, v]) => {
+      if (v !== null && v !== undefined && String(v).trim() !== '' && v !== 'all') {
+        params.set(k, String(v).trim());
+      }
+    });
+    const qs = params.toString();
+    const res = await fetch(qs ? `${API_BASE}/analytics/dashboard?${qs}` : `${API_BASE}/analytics/dashboard`);
+    return res.ok ? await res.json() : null;
+  } catch (err) {
+    return null;
+  }
+}
+
+export async function fetchAiPerformanceInsights(filters = {}) {
+  try {
+    const res = await fetch(`${API_BASE}/analytics/ai-insights`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(filters || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function importPerformanceCsv(file, campaignId = null, sourceLabel = 'csv_import') {
+  const formData = new FormData();
+  formData.append('file', file);
+  if (campaignId) formData.append('campaign_id', String(campaignId));
+  formData.append('source_label', sourceLabel || 'csv_import');
+  try {
+    const res = await fetch(`${API_BASE}/analytics/import-csv`, {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`), rawDetail: data.detail };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export function getAnalyticsCsvTemplateUrl() {
+  return `${API_BASE}/analytics/csv-template`;
+}
+
+export async function fetchPublishedMetrics(params = {}) {
+  try {
+    const clean = new URLSearchParams();
+    if (params.campaign_id) clean.set('campaign_id', String(params.campaign_id));
+    if (params.platform && params.platform !== 'all') clean.set('platform', params.platform);
+    if (params.exclude_simulated) clean.set('exclude_simulated', 'true');
+    const qs = clean.toString();
+    const res = await fetch(qs ? `${API_BASE}/published-metrics?${qs}` : `${API_BASE}/published-metrics`, {
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    });
+    return res.ok ? await res.json() : [];
+  } catch (err) {
+    return [];
+  }
+}
+
+// ============================================================
+// === P1.1: UNIFIED BACKGROUND JOB WORKER POLLING & CANCEL ===
+// ============================================================
+
+export async function pollBackgroundJob(jobKey) {
+  try {
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobKey)}`, {
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function cancelBackgroundJob(jobKey) {
+  try {
+    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobKey)}/cancel`, {
+      method: 'POST',
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function waitForBackgroundJob(jobKey, onProgress = null, { intervalMs = 800, timeoutMs = 180000 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const state = await pollBackgroundJob(jobKey);
+    if (!state) return { error: true, detail: 'Không lấy được trạng thái tác vụ nền.' };
+    if (onProgress) onProgress(state);
+    if (state.status === 'succeeded') return state.result || { success: true, ...state };
+    if (state.status === 'cancelled') return { error: true, cancelled: true, detail: state.stage_message || 'Tác vụ đã bị hủy.' };
+    if (state.status === 'failed') return { error: true, detail: state.error || state.stage_message || 'Tác vụ nền thất bại.' };
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  return { error: true, detail: 'Hết thời gian chờ tác vụ nền (timeout).' };
+}
+
 
 

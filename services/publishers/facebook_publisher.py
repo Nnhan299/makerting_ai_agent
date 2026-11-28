@@ -181,7 +181,8 @@ def fetch_post_metrics(
             "likes": base_likes,
             "comments": base_comments,
             "shares": base_shares,
-            "views": base_views
+            "views": base_views,
+            "mode": "simulated",
         }
 
     try:
@@ -196,8 +197,11 @@ def fetch_post_metrics(
                 "likes": likes,
                 "comments": comments,
                 "shares": shares,
-                "views": likes * 8 + comments * 15  # Ước lượng reach nếu chưa bật page insights
+                "views": likes * 8 + comments * 15,  # Ước lượng khi chưa có quyền read_insights
+                "views_estimated": True,
+                "estimate_note": "views đang tạm ước lượng do chưa bật quyền Meta read_insights (post_impressions).",
+                "mode": "live",
             }
     except Exception as e:
         logger.warning(f"Lỗi lấy metrics từ Facebook: {e}")
-        return {"likes": 0, "comments": 0, "shares": 0, "views": 0}
+        return {"likes": 0, "comments": 0, "shares": 0, "views": 0, "mode": "error"}

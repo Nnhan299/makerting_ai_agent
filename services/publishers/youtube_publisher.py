@@ -104,7 +104,8 @@ def fetch_video_metrics(video_id: str) -> Dict[str, Any]:
             "views": (h % 5000) + 1200,
             "likes": (h % 600) + 80,
             "comments": (h % 120) + 15,
-            "shares": (h % 90) + 10
+            "shares": (h % 90) + 10,
+            "mode": "simulated",
         }
 
     try:
@@ -123,9 +124,12 @@ def fetch_video_metrics(video_id: str) -> Dict[str, Any]:
                 "views": int(stats.get("viewCount", 0)),
                 "likes": int(stats.get("likeCount", 0)),
                 "comments": int(stats.get("commentCount", 0)),
-                "shares": int(stats.get("likeCount", 0)) // 5
+                "shares": int(stats.get("likeCount", 0)) // 5,
+                "shares_estimated": True,
+                "estimate_note": "YouTube Data API v3 không trả trực tiếp shareCount; shares đang tạm ước lượng từ likeCount // 5.",
+                "mode": "live",
             }
-        return {"views": 0, "likes": 0, "comments": 0, "shares": 0}
+        return {"views": 0, "likes": 0, "comments": 0, "shares": 0, "mode": "live"}
     except Exception as e:
         logger.warning(f"Lỗi lấy metrics YouTube: {e}")
-        return {"views": 0, "likes": 0, "comments": 0, "shares": 0}
+        return {"views": 0, "likes": 0, "comments": 0, "shares": 0, "mode": "error"}

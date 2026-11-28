@@ -7,13 +7,18 @@ FastAPI Backend Server kết nối trực tiếp với PostgreSQL / SQLite thôn
 import os
 import sys
 import time
+import json
+import asyncio
+import logging
 from typing import Optional, List, Dict, Any
-from datetime import datetime
+from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
-from fastapi import FastAPI, HTTPException, Query, Body, File, UploadFile, Form, BackgroundTasks
-from fastapi.staticfiles import StaticFiles
+from fastapi import FastAPI, HTTPException, Query, Body, File, UploadFile, Form, BackgroundTasks, Request, Response
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
+
+logger = logging.getLogger("api_server")
 
 # Đảm bảo import được module database
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -21,16 +26,35 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from database.connection import get_connection, get_db_type, is_postgres_available
 import database.crud as crud
 from agents.dynamic_market_analyzer import analyze_swot, analyze_competitors, analyze_stp
-from utils.llm_client import LLMClient
+from utils.llm_client import LLMClient, LLMUnavailableError
+from utils.auth import (
+    AUTH_COOKIE_NAME,
+    AuthTokenError,
+    create_access_token,
+    verify_access_token,
+    extract_token_from_request,
+    DEFAULT_TOKEN_TTL_SEC,
+    REMEMBER_TOKEN_TTL_SEC,
+)
 from agents.orchestrator import AgentOrchestrator
 from services.vector_memory import save_brand_memory, search_brand_memory, search_legal_rules
 from services.scheduler import publish_post_now, sync_post_metrics_now, start_scheduler, shutdown_scheduler
 from services.video.short_video_producer import produce_short_video, MEDIA_ROOT
 from services.video.koc_video_auditor import audit_koc_video, UPLOAD_KOC_DIR
+from services.job_worker import job_worker, recover_orphaned_jobs
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Khôi phục các tác vụ nền bị treo 'running' từ lần restart trước
+    try:
+        conn_rec = get_connection()
+        try:
+            recover_orphaned_jobs(conn_rec)
+        finally:
+            conn_rec.close()
+    except Exception as e:
+        print(f"[WARN] Job recovery startup: {e}")
     # Seed dữ liệu mẫu PureGlow nếu DB trống (thay thế @app.on_event("startup") đã deprecated)
     try:
         seed_pureglow_if_needed()
@@ -42,7 +66,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         print(f"[WARN] Scheduler startup: {e}")
     yield
-    # Dọn dẹp và dừng scheduler khi tắt server
+    # Dọn dẹp và dừng worker nền + scheduler khi tắt server
+    try:
+        job_worker.shutdown()
+    except Exception:
+        pass
     try:
         shutdown_scheduler()
     except Exception:
@@ -56,19 +84,193 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Cho phép CORS cho frontend Vite (port 3000)
+# Cho phép CORS giới hạn theo danh sách nguồn tin cậy (cấu hình qua CORS_ORIGINS trong .env)
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+_ENV_CORS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+CORS_ALLOWED_ORIGINS = _ENV_CORS if _ENV_CORS else _DEFAULT_CORS_ORIGINS
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-User-Role", "X-User-Id", "Accept"],
 )
 
-# Mount thư mục lưu media cho frontend truy cập trực tiếp video và ảnh
+# Khởi tạo thư mục lưu media (phục vụ qua endpoint có kiểm tra bảo mật thay vì StaticFiles mở công khai)
 os.makedirs("media", exist_ok=True)
 os.makedirs(UPLOAD_KOC_DIR, exist_ok=True)
-app.mount("/media", StaticFiles(directory="media"), name="media")
+
+
+def _is_strict_jwt_auth() -> bool:
+    """Bật xác thực JWT bắt buộc trong môi trường vận hành thật (tắt fallback header ẩn danh)."""
+    if os.getenv("ENFORCE_JWT_AUTH", "").strip() == "1":
+        return True
+    if os.getenv("ENFORCE_JWT_AUTH", "").strip() == "0":
+        return False
+    return os.getenv("TESTING") != "1"
+
+
+def _get_current_actor(request: Request, fallback_role: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Xác định danh tính người gọi API.
+    - Nếu có JWT (Authorization Bearer / Cookie / query token): BẮT BUỘC xác thực chữ ký HS256 & hạn exp.
+      Token sai/hết hạn luôn trả 401; vai trò và user_id lấy hoàn toàn từ JWT (không thể giả mạo X-User-Role).
+    - Nếu không có JWT: trả trạng thái authenticated=False (chỉ dùng header trong chế độ TESTING=1 tương thích ngược).
+    """
+    token = extract_token_from_request(request)
+    if token:
+        try:
+            claims = verify_access_token(token)
+        except AuthTokenError as exc:
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "INVALID_TOKEN", "message": str(exc)},
+            )
+        return {
+            "authenticated": True,
+            "user_id": str(claims.get("uid") or claims.get("sub") or ""),
+            "username": str(claims.get("username") or ""),
+            "role": str(claims.get("role") or "Content Creator"),
+            "source": "jwt",
+        }
+
+    hdr_role = (request.headers.get("X-User-Role") or fallback_role or "").strip()
+    hdr_uid = (request.headers.get("X-User-Id") or "").strip()
+    return {
+        "authenticated": False,
+        "user_id": hdr_uid,
+        "username": "",
+        "role": hdr_role,
+        "source": "header" if hdr_role else "anonymous",
+    }
+
+
+def _require_roles(
+    request: Request,
+    allowed_roles: set,
+    fallback_role: Optional[str] = None,
+    require_explicit_in_testing: bool = False,
+) -> Dict[str, Any]:
+    """Kiểm tra phân quyền RBAC nghiêm ngặt (ưu tiên JWT; chặn giả mạo header ở chế độ production)."""
+    actor = _get_current_actor(request, fallback_role=fallback_role)
+    role_lower = (actor.get("role") or "").strip().lower()
+
+    if actor["authenticated"]:
+        if role_lower not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "FORBIDDEN_ROLE",
+                    "message": "Tài khoản hiện tại không có quyền thực hiện thao tác này.",
+                    "current_role": actor.get("role") or "unknown",
+                },
+            )
+        return actor
+
+    # Chế độ production (TESTING != 1): BẮT BUỘC phải có JWT hợp lệ, từ chối hoàn toàn header tự khai báo
+    if _is_strict_jwt_auth():
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "code": "AUTH_REQUIRED",
+                "message": "Yêu cầu đăng nhập (Authorization: Bearer JWT hợp lệ) để thực hiện thao tác quản trị.",
+            },
+        )
+
+    # Chế độ kiểm thử tự động (TESTING=1) tương thích ngược với bộ test cũ
+    if role_lower:
+        if role_lower not in allowed_roles:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": "FORBIDDEN_ROLE",
+                    "message": "Vai trò hiện tại không có quyền thực hiện thao tác này.",
+                    "current_role": actor.get("role") or "unknown",
+                },
+            )
+    elif require_explicit_in_testing:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "FORBIDDEN_ROLE",
+                "message": "Thiếu thông tin vai trò được phép thực hiện thao tác này.",
+                "current_role": "unknown",
+            },
+        )
+    return actor
+
+
+@app.get("/media/{file_path:path}")
+def serve_protected_media(file_path: str, request: Request):
+    """
+    Phục vụ tệp trong thư mục media/ có kiểm soát Path Traversal và phân quyền RBAC theo media_assets.
+    - Chặn tuyệt đối ../ hoặc tệp ẩn (.env, .jwt_secret...).
+    - Tài nguyên nhạy cảm (uploaded_koc/, research_docs/) yêu cầu phiên đăng nhập JWT ở chế độ production.
+    - Vai trò Content Creator chỉ xem được tài nguyên thuộc owner_id của mình hoặc tài nguyên dùng chung.
+    """
+    clean_rel = (file_path or "").replace("\\", "/").lstrip("/")
+    if not clean_rel or any(part in ("..", ".") or part.startswith(".") for part in clean_rel.split("/")):
+        raise HTTPException(status_code=400, detail="Đường dẫn tài nguyên media không hợp lệ.")
+
+    media_root = os.path.abspath(os.getenv("MEDIA_DIR", "media"))
+    full_path = os.path.abspath(os.path.join(media_root, clean_rel))
+    try:
+        if os.path.commonpath([media_root, full_path]) != media_root:
+            raise HTTPException(status_code=403, detail="Từ chối truy cập ngoài không gian media.")
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Từ chối truy cập ngoài không gian media.")
+
+    if not os.path.isfile(full_path):
+        raise HTTPException(status_code=404, detail="Không tìm thấy tệp media yêu cầu.")
+
+    actor = _get_current_actor(request)
+    is_private_dir = clean_rel.startswith(("uploaded_koc/", "research_docs/"))
+
+    # Tra cứu metadata chủ sở hữu trong media_assets (nếu có)
+    asset_owner = None
+    try:
+        conn = get_connection()
+        try:
+            is_pg = get_db_type(conn) == "postgres"
+            ph = "%s" if is_pg else "?"
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT owner_id FROM media_assets WHERE file_url = {ph} ORDER BY id DESC LIMIT 1",
+                (f"/media/{clean_rel}",),
+            )
+            row = cur.fetchone()
+            cur.close()
+            if row:
+                asset_owner = row["owner_id"] if isinstance(row, dict) else row[0]
+        finally:
+            conn.close()
+    except Exception:
+        asset_owner = None
+
+    if _is_strict_jwt_auth() and (is_private_dir or asset_owner) and not actor["authenticated"]:
+        raise HTTPException(
+            status_code=401,
+            detail={"code": "AUTH_REQUIRED", "message": "Cần đăng nhập để truy cập tệp media nội bộ."},
+        )
+
+    actor_role = (actor.get("role") or "").strip().lower()
+    actor_uid = str(actor.get("user_id") or "").strip()
+    actor_uname = str(actor.get("username") or "").strip()
+    if actor_role == "content creator" and asset_owner:
+        allowed_owners = {x for x in (actor_uid, actor_uname) if x}
+        if str(asset_owner).strip() not in allowed_owners:
+            raise HTTPException(
+                status_code=403,
+                detail="Content Creator không có quyền truy cập tệp media thuộc sở hữu người khác.",
+            )
+
+    return FileResponse(full_path, headers={"Cache-Control": "private, max-age=300"})
 
 
 # ============================================================
@@ -213,6 +415,125 @@ class PostFeedbackRequest(BaseModel):
 class GenerateVideoRequest(BaseModel):
     script_scenes: Optional[List[Dict[str, Any]]] = None
     base_text: Optional[str] = None
+    aspect_ratio: Optional[str] = "9:16"
+    voice_id: Optional[str] = "female_warm"
+    voice_speed: Optional[float] = 1.0
+
+class VideoScriptRequest(BaseModel):
+    post_id: Optional[int] = None
+    campaign_id: Optional[int] = None
+    product_name: Optional[str] = ""
+    title: Optional[str] = ""
+    content: Optional[str] = ""
+    industry: Optional[str] = "general"
+    template_id: Optional[str] = "product_ad"
+    target_duration_sec: int = 30
+    scene_count: Optional[int] = None
+    channel: Optional[str] = "TikTok"
+
+class VideoSceneVisualRequest(BaseModel):
+    campaign_id: Optional[int] = None
+    post_id: Optional[int] = None
+    product_name: Optional[str] = "Sản phẩm thương mại"
+    product_image_url: Optional[str] = None
+    industry: Optional[str] = "general"
+    aspect_ratio: Optional[str] = "9:16"
+    style_preset: Optional[str] = "studio_minimal"
+    scenes: List[Dict[str, Any]]
+    scene_index: Optional[int] = None  # None = tạo cho tất cả cảnh chưa có ảnh; int (0-based) = chỉ tạo cho 1 cảnh
+    provider: Optional[str] = "auto"
+    allow_local_fallback: bool = True
+
+class VideoAssembleRequest(BaseModel):
+    project_key: Optional[str] = None
+    campaign_id: Optional[int] = None
+    post_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    aspect_ratio: Optional[str] = "9:16"
+    voice_id: Optional[str] = "female_warm"
+    voice_speed: float = 1.0
+    pause_between_scenes_sec: float = 0.25
+    enable_tts: bool = True
+    bgm_url: Optional[str] = None
+    bgm_volume: float = 0.18
+    burn_subtitles: bool = True
+    brand_logo_url: Optional[str] = None
+    cta_end_text: Optional[str] = ""
+    require_real_media: bool = True
+    rerender_only_scene_index: Optional[int] = None
+    scenes: List[Dict[str, Any]]
+    async_mode: bool = False
+
+class VideoAiClipRequest(BaseModel):
+    campaign_id: Optional[int] = None
+    post_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    provider: str = "runway"  # runway | veo | kling
+    prompt: str
+    duration_sec: float = 5.0
+    aspect_ratio: str = "9:16"
+    image_url: Optional[str] = None
+    async_mode: bool = False
+
+class GenerateVariantsRequest(BaseModel):
+    post_id: Optional[int] = None
+    campaign_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    product_image_url: Optional[str] = None
+    style_reference_url: Optional[str] = None
+    layout_reference_url: Optional[str] = None
+    model_reference_url: Optional[str] = None
+    model_rights_confirmed: bool = False
+    industry: Optional[str] = "general"
+    brand_name: Optional[str] = ""
+    product_name: Optional[str] = "Sản phẩm thương mại"
+    product_description: Optional[str] = ""
+    usp: Optional[str] = ""
+    key_message: Optional[str] = ""
+    objective: Optional[str] = "product_showcase"
+    setting: Optional[str] = ""
+    style_preset: Optional[str] = "studio_minimal"
+    style_presets: Optional[List[str]] = None
+    aspect_ratio: Optional[str] = "1:1"
+    variants_count: int = 1
+    creative_mode: Optional[str] = "composite"  # composite | ai_redraw_experimental | graphic_poster
+    ai_redraw_confirmed: bool = False
+    before_after_real_data_confirmed: bool = False
+    character: Optional[str] = "none"
+    character_details: Optional[str] = ""
+    composition: Optional[str] = "close_up"
+    include_text: bool = False
+    badge_text: Optional[str] = None
+    slogan_text: Optional[str] = None
+    cta_text: Optional[str] = None
+    prompt: Optional[str] = None
+    negative_prompt: Optional[str] = None
+    resolution: Optional[str] = "standard"
+    creativity: Optional[float] = 0.5
+    fidelity: Optional[float] = 0.9
+    realism: Optional[float] = 0.9
+    provider: Optional[str] = "auto"  # auto | gemini_image | openai_image | studio_composite_local | graphic
+    allow_local_fallback: bool = False
+    ai_disclosure_label: bool = False
+    async_mode: bool = False
+
+class AiPromptAssistRequest(BaseModel):
+    product_name: str
+    brand_name: Optional[str] = ""
+    category: Optional[str] = "general"
+    industry: Optional[str] = None
+    product_description: Optional[str] = ""
+    usp: Optional[str] = ""
+    key_message: Optional[str] = ""
+    objective: Optional[str] = "product_showcase"
+    style_preset: Optional[str] = "studio_minimal"
+    style_presets: Optional[List[str]] = None
+    setting: Optional[str] = ""
+    aspect_ratio: Optional[str] = "1:1"
+    character: Optional[str] = "none"
+    character_details: Optional[str] = ""
+    composition: Optional[str] = "close_up"
+    audience: Optional[str] = None
 
 class BrandRuleCreateRequest(BaseModel):
     rule_name: str
@@ -225,11 +546,12 @@ class UserCreateRequest(BaseModel):
     name: str
     email: Optional[str] = ""
     role: Optional[str] = "Content Creator"
-    password: Optional[str] = "password123"
+    password: Optional[str] = None
 
 class LoginRequest(BaseModel):
     username: str
     password: str
+    remember_me: Optional[bool] = False
 
 
 # ============================================================
@@ -267,22 +589,38 @@ def get_health():
 
 @app.get("/api/campaigns")
 def list_campaigns():
-    """Lấy danh sách tất cả chiến dịch kèm số bài viết và điểm tuân thủ từ DB."""
+    """Lấy danh sách tất cả chiến dịch kèm số bài viết và điểm tuân thủ thật từ DB."""
     conn = get_connection()
     try:
         camps = crud.get_all_campaigns(conn)
         all_posts = crud.get_all_posts(conn)
+        # Tính điểm tuân thủ trung bình thật từ audit_logs nếu có
+        cur = conn.cursor()
+        camp_scores: Dict[int, List[float]] = {}
+        try:
+            cur.execute(
+                """SELECT p.campaign_id, a.compliance_score
+                   FROM audit_logs a
+                   JOIN campaign_posts p ON a.post_id = p.id
+                   WHERE a.compliance_score IS NOT NULL"""
+            )
+            for r in cur.fetchall():
+                cid_r = r["campaign_id"] if isinstance(r, dict) else r[0]
+                sc_r = r["compliance_score"] if isinstance(r, dict) else r[1]
+                if cid_r is not None and sc_r is not None:
+                    camp_scores.setdefault(int(cid_r), []).append(float(sc_r))
+        except Exception:
+            pass
+        finally:
+            cur.close()
 
-        # Ghép thêm metadata cho mỗi chiến dịch
         results = []
         for c in camps:
             cid = c.get("id")
             camp_posts = [p for p in all_posts if p.get("campaign_id") == cid]
-            
-            channels_list = [ch.strip() for ch in (c.get("channels") or "Facebook, TikTok").split(",")]
-            
-            # Tính điểm tuân thủ trung bình
-            compliance = 98.4 if "PureGlow" in c.get("name", "") else 96.5
+            channels_list = [ch.strip() for ch in (c.get("channels") or "").split(",") if ch.strip()]
+            scores = camp_scores.get(int(cid)) if cid else None
+            compliance = round(sum(scores) / len(scores), 1) if scores else None
 
             results.append({
                 "id": cid,
@@ -290,13 +628,14 @@ def list_campaigns():
                 "sku": f"CAM-2026-PG{str(cid).zfill(2)}",
                 "product_name": c.get("product_name"),
                 "target_audience": c.get("target_audience") or "Khách hàng mục tiêu",
-                "budget": c.get("budget") or "$15,000 USD",
-                "status": c.get("status") or "In-Progress",
+                "budget": c.get("budget") or "",
+                "status": c.get("status") or "Draft",
                 "compliance_rate": compliance,
-                "posts_count": len(camp_posts) if len(camp_posts) > 0 else 12,
+                "posts_count": len(camp_posts),
+                "approved_posts_count": len([p for p in camp_posts if p.get("status") in ("Approved", "Published")]),
                 "channels": channels_list,
-                "start_date": str(c.get("start_date") or "2026-10-10"),
-                "end_date": str(c.get("end_date") or "2026-11-10")
+                "start_date": str(c.get("start_date") or ""),
+                "end_date": str(c.get("end_date") or ""),
             })
         return results
     finally:
@@ -430,7 +769,7 @@ def update_brand_rule_endpoint(rule_id: int, body: Dict[str, Any]):
 
 @app.get("/api/posts")
 def list_posts(campaign_id: Optional[int] = None):
-    """Lấy danh sách bài viết từ DB."""
+    """Lấy danh sách bài viết từ DB kèm điểm tuân thủ thật từ audit_logs."""
     conn = get_connection()
     try:
         if campaign_id:
@@ -438,19 +777,38 @@ def list_posts(campaign_id: Optional[int] = None):
         else:
             posts = crud.get_all_posts(conn)
 
+        # Nạp điểm tuân thủ mới nhất cho mỗi post_id từ audit_logs
+        score_map: Dict[int, float] = {}
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT post_id, compliance_score FROM audit_logs ORDER BY id ASC")
+            for r in cur.fetchall():
+                pid_r = r["post_id"] if isinstance(r, dict) else r[0]
+                sc_r = r["compliance_score"] if isinstance(r, dict) else r[1]
+                if pid_r is not None and sc_r is not None:
+                    score_map[int(pid_r)] = round(float(sc_r), 1)
+        except Exception:
+            pass
+        finally:
+            cur.close()
+
         formatted = []
         for p in posts:
+            pid = p.get("id")
+            st = p.get("status") or "Pending"
             formatted.append({
-                "id": p.get("id"),
+                "id": pid,
                 "campaign_id": p.get("campaign_id"),
                 "stage": p.get("stage") or "Teaser",
                 "channel": p.get("channel") or "Facebook",
                 "title": p.get("title") or "Bản thảo bài đăng đa kênh",
                 "content": p.get("content") or "",
-                "scheduled_date": str(p.get("scheduled_date") or "2026-10-15"),
-                "status": p.get("status") or "Approved",
-                "compliance_score": 98 if p.get("status") == "Approved" else 92,
-                "media_url": p.get("media_url") or "https://images.unsplash.com/photo-1620916566398-39f1143ab7be?w=600&auto=format&fit=crop&q=80"
+                "scheduled_date": str(p.get("scheduled_date") or ""),
+                "status": st,
+                "format": p.get("format") or "text_post",
+                "post_kind": p.get("post_kind") or "organic",
+                "compliance_score": score_map.get(int(pid)) if pid is not None else None,
+                "media_url": p.get("media_url") or "",
             })
         return formatted
     finally:
@@ -469,7 +827,8 @@ def update_post_endpoint(post_id: int, req: PostUpdateRequest):
             if p_before:
                 new_title = req.title if req.title is not None else p_before.get("title", "")
                 new_content = req.content if req.content is not None else p_before.get("content", "")
-                crud.update_post_content(conn, post_id, new_title, new_content, req.media_url)
+                new_media = req.media_url if req.media_url is not None else p_before.get("media_url")
+                crud.update_post_content(conn, post_id, new_title, new_content, new_media)
 
                 # Human-in-the-Loop: Tự động học nếu nội dung thay đổi đáng kể
                 old_cnt = (p_before.get("content") or "").strip()
@@ -486,6 +845,8 @@ def update_post_endpoint(post_id: int, req: PostUpdateRequest):
                         )
                     except Exception as e_mem:
                         print(f"[WARN] Khong the luu brand memory: {e_mem}")
+        elif req.media_url is not None:
+            crud.update_post_media(conn, post_id, req.media_url)
 
         return {"success": True, "message": f"Đã cập nhật bài viết #{post_id} trong DB."}
     finally:
@@ -504,6 +865,8 @@ def submit_post_feedback_endpoint(post_id: int, req: PostFeedbackRequest):
         improved_txt = req.edited_content or p.get("content", "")
         if req.edited_content and req.edited_content != p.get("content"):
             crud.update_post_content(conn, post_id, p.get("title", ""), req.edited_content, p.get("media_url"))
+        if req.is_approved:
+            crud.update_post_status(conn, post_id, "Approved")
 
         mem_id = save_brand_memory(
             brand_id=str(p.get("campaign_id", "default")),
@@ -524,9 +887,1524 @@ def submit_post_feedback_endpoint(post_id: int, req: PostFeedbackRequest):
         conn.close()
 
 
+def _safe_resolve_media_path(url: Optional[str]) -> Optional[str]:
+    """
+    Giải mã an toàn URL /media/... thành đường dẫn cục bộ.
+    Chặn triệt để path traversal (../, \\, ký tự null, đường dẫn ngoài MEDIA_ROOT).
+    """
+    if not url:
+        return None
+    if "\x00" in url or ".." in url:
+        raise HTTPException(status_code=400, detail="Đường dẫn media không hợp lệ (phát hiện path traversal).")
+    if not url.startswith("/media/"):
+        raise HTTPException(status_code=400, detail="URL media phải nằm trong không gian lưu trữ /media/.")
+
+    rel = url[len("/media/"):].lstrip("/\\")
+    base_real = os.path.realpath(MEDIA_ROOT)
+    candidate_real = os.path.realpath(os.path.join(base_real, rel))
+    if not (candidate_real == base_real or candidate_real.startswith(base_real + os.sep)):
+        raise HTTPException(status_code=400, detail="Đường dẫn media vượt ngoài phạm vi cho phép (path traversal blocked).")
+    return candidate_real if os.path.exists(candidate_real) else None
+
+
+def _audit_visual_texts(conn, texts: List[str]) -> Optional[Dict[str, Any]]:
+    """
+    Kiểm duyệt mọi văn bản chèn lên ảnh qua Brand Auditor (Layer 1 Regex + Legal KB).
+    Trả về dict vi phạm đầu tiên nếu phát hiện lỗi, ngược lại trả None.
+    """
+    combined_text = " | ".join([t.strip() for t in texts if t and t.strip()])
+    if not combined_text:
+        return None
+
+    rules = crud.get_all_brand_rules(conn)
+    all_forbidden = [r.get("forbidden_words", "") for r in rules if r.get("forbidden_words")]
+    all_forbidden.append("cam kết 100%, đảm bảo 100%, chắc chắn 100%, số 1, tốt nhất, duy nhất, trị dứt điểm, đặc trị dứt điểm, thần dược, chữa khỏi, triệt để, vĩnh viễn")
+    forbidden_combined = ", ".join(all_forbidden)
+
+    from agents.brand_auditor import BrandComplianceAuditorAgent
+    auditor = BrandComplianceAuditorAgent(None)
+    l1 = auditor._layer1_regex_scan(combined_text, forbidden_combined)
+    if l1:
+        v = l1[0]
+        # Tra cứu thêm điều khoản Legal KB liên quan để gợi ý căn cứ pháp lý
+        legal_refs = []
+        try:
+            hits = search_legal_rules(combined_text[:300], top_k=2)
+            legal_refs = [h.get("article_code") for h in hits if h.get("article_code")]
+        except Exception:
+            pass
+        if legal_refs:
+            v["legal_references"] = legal_refs
+        return v
+    return None
+
+
+@app.post("/api/posts/{post_id}/generate-image")
+def generate_post_image_endpoint(post_id: int, req: Optional[Dict[str, Any]] = None):
+    """
+    [Tương thích ngược v3.0] Tạo ảnh visual mới theo tiêu đề & sản phẩm của bài viết và lưu vào media_url.
+    Ưu tiên AI Image Provider nếu đã cấu hình & còn quota; nếu không, dùng Poster đồ họa Pillow
+    được gắn nhãn minh bạch `ai_generated = False` (KHÔNG giả làm ảnh AI).
+    """
+    from services.image_provider import image_manager, ImageProviderError
+    conn = get_connection()
+    try:
+        p = crud.get_post_by_id(conn, post_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài viết.")
+        camp = crud.get_campaign_by_id(conn, p.get("campaign_id")) if p.get("campaign_id") else None
+        custom_title = (req or {}).get("title") if isinstance(req, dict) else None
+        provider_name = (req or {}).get("provider", "auto") if isinstance(req, dict) else "auto"
+        style_preset = (req or {}).get("style_preset", "studio_minimal") if isinstance(req, dict) else "studio_minimal"
+        aspect_ratio = (req or {}).get("aspect_ratio", "1:1") if isinstance(req, dict) else "1:1"
+        prod_img_url = (req or {}).get("product_image_url") if isinstance(req, dict) else None
+
+        prod_img_path = _safe_resolve_media_path(prod_img_url) if prod_img_url else None
+        include_text = bool((req or {}).get("include_text", False)) if isinstance(req, dict) else False
+        badge_text = ((req or {}).get("badge_text", "") if isinstance(req, dict) else "") or ""
+
+        if badge_text.strip():
+            viol = _audit_visual_texts(conn, [badge_text])
+            if viol:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "message": f"Văn bản trên ảnh vi phạm tiêu chuẩn thương hiệu: '{viol.get('offending_text')}'. Gợi ý: {viol.get('suggested_fix')}",
+                        "violation": viol,
+                    },
+                )
+
+        options = {
+            "title": custom_title or p.get("title") or (p.get("content") or "")[:90],
+            "product_name": (camp or {}).get("product_name") or (camp or {}).get("name") or "AuraAI Campaign",
+            "channel": p.get("channel") or "Facebook",
+            "stage": p.get("stage") or "Launch",
+            "post_id": post_id,
+            "product_image_path": prod_img_path,
+            "style_preset": style_preset,
+            "aspect_ratio": aspect_ratio,
+            "include_text": include_text,
+            "badge_text": badge_text,
+            "allow_local_fallback": False,
+        }
+
+        fallback_reason = None
+        res = None
+        try:
+            # Nếu ở TESTING=1 và không chỉ định provider AI, đi thẳng Poster đồ họa nhanh (không gọi mạng tính phí)
+            if os.getenv("TESTING") == "1" and provider_name in ("auto", "composite", "graphic"):
+                results = image_manager.generate_image_variants(options, variants_count=1, provider_name="graphic")
+                res = results[0]
+            else:
+                results = image_manager.generate_image_variants(options, variants_count=1, provider_name=provider_name)
+                res = results[0]
+        except ImageProviderError as e_prov:
+            # Tương thích ngược endpoint v3: rơi về Poster đồ họa Pillow gắn nhãn minh bạch ai_generated=False
+            fallback_reason = e_prov.message
+            results = image_manager.generate_image_variants(options, variants_count=1, provider_name="graphic")
+            res = results[0]
+            res.setdefault("metadata", {})["fallback_reason"] = fallback_reason
+
+        if not res or not res.get("success"):
+            raise HTTPException(status_code=500, detail="Không thể tạo ảnh visual.")
+
+        media_url = res["image_url"]
+        crud.update_post_media(conn, post_id, media_url)
+
+        job_id = crud.create_image_generation_job(
+            conn,
+            provider=res.get("provider", "pillow_graphic"),
+            job_type="single_post_visual",
+            campaign_id=p.get("campaign_id"),
+            post_id=post_id,
+            model=res.get("model", "pillow-poster-v3.0"),
+            prompt_sent=res.get("prompt_used"),
+            aspect_ratio=aspect_ratio,
+            variants_count=1,
+            options_json=json.dumps(options, ensure_ascii=False),
+            cost_estimate=float(res.get("cost_estimate", 0.0)),
+            status="succeeded",
+        )
+        crud.update_image_generation_job(
+            conn,
+            job_id,
+            "succeeded",
+            output_urls=[media_url],
+            duration_ms=res.get("duration_ms", 0),
+        )
+
+        asset_id = crud.create_media_asset(
+            conn,
+            asset_type="generated_image" if res.get("ai_generated") else "graphic_poster",
+            file_path=res.get("file_path", ""),
+            file_url=media_url,
+            file_size_bytes=os.path.getsize(res["file_path"]) if os.path.exists(res.get("file_path", "")) else 0,
+            aspect_ratio=aspect_ratio,
+            width=res.get("width", 1080),
+            height=res.get("height", 1080),
+            ai_generated=bool(res.get("ai_generated", False)),
+            provider=res.get("provider"),
+            model=res.get("model"),
+            prompt=res.get("prompt_used"),
+            metadata_json=json.dumps(res.get("metadata", {}), ensure_ascii=False),
+            campaign_id=p.get("campaign_id"),
+            post_id=post_id,
+            job_id=job_id,
+            compliance_status="approved",
+        )
+
+        return {
+            "success": True,
+            "post_id": post_id,
+            "media_url": media_url,
+            "job_id": job_id,
+            "asset_id": asset_id,
+            "provider": res.get("provider", "pillow_graphic"),
+            "ai_generated": bool(res.get("ai_generated", False)),
+            "label": (res.get("metadata") or {}).get("label", "Poster đồ họa (Pillow)"),
+            "fallback_reason": fallback_reason,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/media/upload-product")
+async def upload_product_media_endpoint(
+    file: UploadFile = File(...),
+    campaign_id: Optional[int] = Form(None),
+    asset_type: str = Form("product_raw"),
+    rights_confirmed: bool = Form(False),
+    owner_id: Optional[str] = Form(None),
+):
+    """
+    Upload ảnh đầu vào (phân biệt rõ 4 loại theo Phase 1.2):
+    - product_raw: Ảnh sản phẩm gốc (mặc định)
+    - style_reference: Ảnh tham khảo phong cách
+    - layout_reference: Ảnh tham khảo bố cục
+    - model_reference: Ảnh người mẫu tham chiếu (BẮT BUỘC rights_confirmed=True)
+    - before_after_proof: Ảnh dữ liệu thật Before/After
+    Kiểm tra MIME thật (magic bytes qua Pillow verify), giới hạn 10MB, chống path traversal.
+    """
+    allowed_asset_types = {"product_raw", "style_reference", "layout_reference", "model_reference", "before_after_proof"}
+    if asset_type not in allowed_asset_types:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Loại tài nguyên không hợp lệ: '{asset_type}'. Cho phép: {', '.join(sorted(allowed_asset_types))}.",
+        )
+
+    if asset_type == "model_reference" and not rights_confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Ảnh người mẫu tham chiếu chỉ được phép sử dụng khi người dùng xác nhận có quyền sử dụng hợp pháp (rights_confirmed=true).",
+        )
+
+    allowed_mimes = {"image/png", "image/jpeg", "image/jpg", "image/webp"}
+    if file.content_type not in allowed_mimes:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Định dạng tệp không hợp lệ: {file.content_type}. Chỉ chấp nhận PNG, JPG, WEBP.",
+        )
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Tệp tải lên rỗng.")
+    if len(content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Dung lượng tệp vượt quá giới hạn 10MB.")
+
+    # Kiểm MIME THẬT bằng magic bytes / Pillow verify (chống giả mạo Content-Type)
+    import io as _io
+    from PIL import Image as _PILImage
+    try:
+        with _PILImage.open(_io.BytesIO(content)) as im_verify:
+            real_fmt = (im_verify.format or "").upper()
+            im_verify.verify()
+        if real_fmt not in ("PNG", "JPEG", "WEBP"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Định dạng ảnh thực tế không được hỗ trợ ({real_fmt}). Chỉ chấp nhận PNG, JPEG, WEBP.",
+            )
+        with _PILImage.open(_io.BytesIO(content)) as im_size:
+            w, h = im_size.size
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(
+            status_code=400,
+            detail="Tệp không phải là ảnh hợp lệ hoặc đã bị hỏng (kiểm tra magic bytes thất bại).",
+        )
+
+    ext_map = {"PNG": "png", "JPEG": "jpg", "WEBP": "webp"}
+    real_mime_map = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+    ext = ext_map[real_fmt]
+    real_mime = real_mime_map[real_fmt]
+
+    sub_dir = "products" if asset_type == "product_raw" else "references"
+    target_dir = os.path.join(MEDIA_ROOT, sub_dir)
+    os.makedirs(target_dir, exist_ok=True)
+    safe_name = f"{asset_type}_{int(time.time() * 1000)}_{abs(hash((file.filename or 'img', len(content)))) % 100000}.{ext}"
+    dest_path = os.path.join(target_dir, safe_name)
+
+    with open(dest_path, "wb") as f:
+        f.write(content)
+
+    file_url = f"/media/{sub_dir}/{safe_name}"
+
+    conn = get_connection()
+    try:
+        asset_id = crud.create_media_asset(
+            conn,
+            asset_type=asset_type,
+            file_path=dest_path,
+            file_url=file_url,
+            file_size_bytes=len(content),
+            mime_type=real_mime,
+            width=w,
+            height=h,
+            ai_generated=False,
+            provider="user_upload",
+            owner_id=owner_id,
+            metadata_json=json.dumps({
+                "original_filename": os.path.basename(file.filename or safe_name),
+                "rights_confirmed": rights_confirmed,
+                "verified_format": real_fmt,
+            }, ensure_ascii=False),
+            campaign_id=campaign_id,
+            compliance_status="approved",
+        )
+        return {
+            "success": True,
+            "file_url": file_url,
+            "file_path": dest_path,
+            "asset_id": asset_id,
+            "asset_type": asset_type,
+            "filename": os.path.basename(file.filename or safe_name),
+            "mime_type": real_mime,
+            "width": w,
+            "height": h,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/images/generate-variants")
+def generate_image_variants_endpoint(req: GenerateVariantsRequest):
+    """
+    Tạo 1–4 biến thể ảnh thương mại (Phase 1 v3.1):
+    - Kiểm duyệt Brand Auditor trên mọi văn bản chèn lên ảnh.
+    - Kiểm soát hạn mức ngày (MAX_DAILY_IMAGE_JOBS) và giới hạn đồng thời.
+    - Bảo toàn 100% bao bì sản phẩm thật ở chế độ composite.
+    - Trung thực về trạng thái AI provider: nếu thiếu key / HTTP 429 và không bật allow_local_fallback,
+      trả lỗi cấu hình rõ ràng (KHÔNG giả lập ảnh AI).
+    """
+    from services.image_provider import (
+        image_manager,
+        build_commercial_prompt,
+        ImageProviderError,
+        ProviderNotConfiguredError,
+        ProviderQuotaError,
+        JobCancelledError,
+    )
+    conn = get_connection()
+    try:
+        # 1. Kiểm tra Brand Auditor cho TẤT CẢ chữ người dùng nhập (badge, slogan, cta)
+        text_fields = [req.badge_text or "", req.slogan_text or "", req.cta_text or ""]
+        viol = _audit_visual_texts(conn, text_fields)
+        if viol:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "BRAND_COMPLIANCE_BLOCKED",
+                    "message": f"Văn bản trên ảnh vi phạm tiêu chuẩn thương hiệu: '{viol.get('offending_text')}'. Gợi ý: {viol.get('suggested_fix')}",
+                    "violation": viol,
+                },
+            )
+
+        # 2. Chặn Before/After giả (Quy tắc A3.11 & Phase 1.3)
+        selected_styles = list(req.style_presets or [])
+        if req.style_preset and req.style_preset not in selected_styles:
+            selected_styles.insert(0, req.style_preset)
+        if "before_after_verified" in selected_styles:
+            if not req.product_image_url or not req.before_after_real_data_confirmed:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "code": "BEFORE_AFTER_DATA_REQUIRED",
+                        "message": "Phong cách Before/After chỉ được phép khi bạn đã tải lên ảnh/dữ liệu thực tế và xác nhận tuân thủ (không tạo ảnh trước-sau giả bằng AI).",
+                    },
+                )
+
+        # 3. Kiểm tra quyền sử dụng ảnh người mẫu tham chiếu (Phase 1.2)
+        if req.model_reference_url and not req.model_rights_confirmed:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "MODEL_RIGHTS_REQUIRED",
+                    "message": "Bắt buộc xác nhận bạn có quyền sử dụng hợp pháp đối với ảnh người mẫu tham chiếu.",
+                },
+            )
+
+        # 4. Kiểm soát hạn mức ngày (Quy tắc A3.16)
+        max_daily = int(os.getenv("MAX_DAILY_IMAGE_JOBS", "100"))
+        today_count = crud.count_today_image_jobs(conn, owner_id=req.owner_id)
+        if today_count >= max_daily:
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "DAILY_QUOTA_EXCEEDED",
+                    "message": f"Đã đạt hạn mức tối đa {max_daily} tác vụ sinh ảnh trong ngày (MAX_DAILY_IMAGE_JOBS).",
+                },
+            )
+
+        # 5. Giải mã an toàn tất cả đường dẫn media (chống path traversal)
+        prod_path = _safe_resolve_media_path(req.product_image_url) if req.product_image_url else None
+        style_ref_path = _safe_resolve_media_path(req.style_reference_url) if req.style_reference_url else None
+        layout_ref_path = _safe_resolve_media_path(req.layout_reference_url) if req.layout_reference_url else None
+        model_ref_path = _safe_resolve_media_path(req.model_reference_url) if req.model_reference_url else None
+
+        variants_count = max(1, min(int(req.variants_count), 4))
+        creative_mode = req.creative_mode or "composite"
+
+        options = {
+            "industry": req.industry or "general",
+            "brand_name": req.brand_name or "",
+            "product_name": req.product_name or "Sản phẩm AuraAI",
+            "product_description": req.product_description or "",
+            "usp": req.usp or "",
+            "key_message": req.key_message or "",
+            "objective": req.objective or "product_showcase",
+            "setting": req.setting or "",
+            "product_image_path": prod_path,
+            "style_reference_path": style_ref_path,
+            "layout_reference_path": layout_ref_path,
+            "model_reference_path": model_ref_path,
+            "style_preset": req.style_preset or "studio_minimal",
+            "style_presets": selected_styles,
+            "aspect_ratio": req.aspect_ratio or "1:1",
+            "creative_mode": creative_mode,
+            "character": req.character or "none",
+            "character_details": req.character_details or "",
+            "composition": req.composition or "close_up",
+            "include_text": bool(req.include_text),
+            "badge_text": (req.badge_text or "").strip(),
+            "slogan_text": (req.slogan_text or "").strip(),
+            "cta_text": (req.cta_text or "").strip(),
+            "prompt": req.prompt or "",
+            "negative_prompt": req.negative_prompt or "",
+            "resolution": req.resolution or "standard",
+            "creativity": req.creativity,
+            "fidelity": req.fidelity,
+            "realism": req.realism,
+            "allow_local_fallback": bool(req.allow_local_fallback),
+            "post_id": req.post_id,
+            "campaign_id": req.campaign_id,
+        }
+
+        preview_prompt, _ = build_commercial_prompt(options, backdrop_only=bool(prod_path and creative_mode == "composite"))
+        est_cost = image_manager.estimate_cost_usd(req.provider or "auto", variants_count)
+
+        # 6. Tạo bản ghi Job (trạng thái queued nếu chạy nền async_mode, running nếu đồng bộ)
+        job_id = crud.create_image_generation_job(
+            conn,
+            provider=req.provider or "auto",
+            job_type=creative_mode,
+            campaign_id=req.campaign_id,
+            post_id=req.post_id,
+            owner_id=req.owner_id,
+            model="pending",
+            prompt_sent=preview_prompt,
+            aspect_ratio=req.aspect_ratio or "1:1",
+            variants_count=variants_count,
+            options_json=json.dumps({k: v for k, v in options.items() if not k.endswith("_path")}, ensure_ascii=False),
+            cost_estimate=est_cost,
+            status="queued" if req.async_mode else "running",
+        )
+
+        if req.async_mode:
+            def _bg_image_task(progress_cb, cancel_ev):
+                progress_cb(15, f"Đang khởi chạy sinh {variants_count} biến thể ảnh...")
+                t_bg = time.time()
+                bg_conn = get_connection()
+                try:
+                    crud.update_image_generation_job(bg_conn, job_id, "running")
+                    variants_bg = image_manager.generate_image_variants(
+                        options,
+                        variants_count=variants_count,
+                        provider_name=req.provider,
+                        job_id=job_id,
+                    )
+                    if cancel_ev.is_set():
+                        crud.update_image_generation_job(bg_conn, job_id, "cancelled", error_message="Đã hủy theo yêu cầu", duration_ms=int((time.time() - t_bg) * 1000))
+                        return {"success": False, "status": "cancelled", "job_id": job_id}
+                    progress_cb(85, "Đang lưu tài nguyên ảnh vào thư viện Media Assets...")
+                    dur_bg = int((time.time() - t_bg) * 1000)
+                    urls_bg = [v["image_url"] for v in variants_bg if v.get("success")]
+                    act_prov = variants_bg[0].get("provider", req.provider or "auto") if variants_bg else (req.provider or "auto")
+                    act_mod = variants_bg[0].get("model", "unknown") if variants_bg else "unknown"
+                    act_prompt = variants_bg[0].get("prompt_used", preview_prompt) if variants_bg else preview_prompt
+                    act_cost = round(sum(float(v.get("cost_estimate", 0.0)) for v in variants_bg), 4)
+                    crud.update_image_generation_job(
+                        bg_conn, job_id, "succeeded",
+                        output_urls=urls_bg, provider=act_prov, model=act_mod,
+                        prompt_sent=act_prompt, cost_estimate=act_cost, duration_ms=dur_bg,
+                    )
+                    for v in variants_bg:
+                        if v.get("success"):
+                            aid = crud.create_media_asset(
+                                bg_conn,
+                                asset_type="generated_image" if v.get("ai_generated") else "studio_composite_local",
+                                file_path=v.get("file_path", ""),
+                                file_url=v.get("image_url", ""),
+                                file_size_bytes=os.path.getsize(v["file_path"]) if os.path.exists(v.get("file_path", "")) else 0,
+                                aspect_ratio=v.get("aspect_ratio", "1:1"),
+                                width=v.get("width", 1080),
+                                height=v.get("height", 1080),
+                                ai_generated=bool(v.get("ai_generated", False)),
+                                ai_disclosure_label=bool(req.ai_disclosure_label and v.get("ai_generated", False)),
+                                provider=v.get("provider", act_prov),
+                                model=v.get("model", act_mod),
+                                prompt=v.get("prompt_used", act_prompt),
+                                owner_id=req.owner_id,
+                                metadata_json=json.dumps(v.get("metadata", {}), ensure_ascii=False),
+                                campaign_id=req.campaign_id,
+                                post_id=req.post_id,
+                                job_id=job_id,
+                                compliance_status="pending_packaging_review" if creative_mode == "ai_redraw_experimental" else "approved",
+                            )
+                            v["asset_id"] = aid
+                    if req.post_id and urls_bg and (creative_mode != "ai_redraw_experimental" or req.ai_redraw_confirmed):
+                        crud.update_post_media(bg_conn, req.post_id, urls_bg[0])
+                    return {
+                        "success": True,
+                        "job_id": job_id,
+                        "status": "succeeded",
+                        "variants": variants_bg,
+                        "output_urls": urls_bg,
+                        "provider": act_prov,
+                        "model": act_mod,
+                        "duration_ms": dur_bg,
+                    }
+                except Exception as exc_bg:
+                    crud.update_image_generation_job(bg_conn, job_id, "failed", error_message=str(exc_bg), duration_ms=int((time.time() - t_bg) * 1000))
+                    raise
+                finally:
+                    bg_conn.close()
+
+            st = job_worker.submit_job(
+                job_type="image",
+                worker_fn=_bg_image_task,
+                job_key=f"image_{job_id}",
+                db_job_id=job_id,
+                cancel_hook=lambda: image_manager.cancel_job(job_id),
+            )
+            return {
+                "success": True,
+                "async_mode": True,
+                "job_id": job_id,
+                "job_key": st.job_key,
+                "status": st.status,
+                "progress_pct": st.progress_pct,
+                "stage_message": st.stage_message,
+            }
+
+        t_start = time.time()
+        try:
+            variants = image_manager.generate_image_variants(
+                options,
+                variants_count=variants_count,
+                provider_name=req.provider,
+                job_id=job_id,
+            )
+        except JobCancelledError as ce:
+            crud.update_image_generation_job(conn, job_id, "cancelled", error_message=ce.message, duration_ms=int((time.time() - t_start) * 1000))
+            raise HTTPException(status_code=499, detail={"code": ce.code, "message": ce.message, "job_id": job_id})
+        except ProviderNotConfiguredError as nce:
+            crud.update_image_generation_job(conn, job_id, "failed", error_message=nce.message, duration_ms=int((time.time() - t_start) * 1000))
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": nce.code,
+                    "message": nce.message,
+                    "missing_env_var": nce.env_var,
+                    "can_use_local_fallback": True,
+                    "job_id": job_id,
+                },
+            )
+        except ProviderQuotaError as qe:
+            crud.update_image_generation_job(conn, job_id, "failed", error_message=qe.message, duration_ms=int((time.time() - t_start) * 1000))
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": qe.code,
+                    "message": qe.message,
+                    "is_free_tier_zero": qe.is_free_tier_zero,
+                    "can_use_local_fallback": True,
+                    "job_id": job_id,
+                },
+            )
+        except ImageProviderError as pe:
+            crud.update_image_generation_job(conn, job_id, "failed", error_message=pe.message, duration_ms=int((time.time() - t_start) * 1000))
+            raise HTTPException(
+                status_code=pe.http_status,
+                detail={"code": pe.code, "message": pe.message, "can_use_local_fallback": True, "job_id": job_id},
+            )
+
+        total_duration_ms = int((time.time() - t_start) * 1000)
+        urls = [v["image_url"] for v in variants if v.get("success")]
+        actual_provider = variants[0].get("provider", req.provider or "auto") if variants else (req.provider or "auto")
+        actual_model = variants[0].get("model", "unknown") if variants else "unknown"
+        actual_prompt = variants[0].get("prompt_used", preview_prompt) if variants else preview_prompt
+        actual_cost = round(sum(float(v.get("cost_estimate", 0.0)) for v in variants), 4)
+
+        crud.update_image_generation_job(
+            conn,
+            job_id,
+            "succeeded",
+            output_urls=urls,
+            provider=actual_provider,
+            model=actual_model,
+            prompt_sent=actual_prompt,
+            cost_estimate=actual_cost,
+            duration_ms=total_duration_ms,
+        )
+
+        # Lưu từng biến thể vào media_assets kèm trạng thái tuân thủ & ai_generated trung thực
+        for v in variants:
+            if v.get("success"):
+                asset_id = crud.create_media_asset(
+                    conn,
+                    asset_type="generated_image" if v.get("ai_generated") else "studio_composite_local",
+                    file_path=v.get("file_path", ""),
+                    file_url=v.get("image_url", ""),
+                    file_size_bytes=os.path.getsize(v["file_path"]) if os.path.exists(v.get("file_path", "")) else 0,
+                    aspect_ratio=v.get("aspect_ratio", "1:1"),
+                    width=v.get("width", 1080),
+                    height=v.get("height", 1080),
+                    ai_generated=bool(v.get("ai_generated", False)),
+                    ai_disclosure_label=bool(req.ai_disclosure_label and v.get("ai_generated", False)),
+                    provider=v.get("provider", actual_provider),
+                    model=v.get("model", actual_model),
+                    prompt=v.get("prompt_used", actual_prompt),
+                    owner_id=req.owner_id,
+                    metadata_json=json.dumps(v.get("metadata", {}), ensure_ascii=False),
+                    campaign_id=req.campaign_id,
+                    post_id=req.post_id,
+                    job_id=job_id,
+                    compliance_status="pending_packaging_review" if creative_mode == "ai_redraw_experimental" else "approved",
+                )
+                v["asset_id"] = asset_id
+
+        # Ở chế độ thử nghiệm AI vẽ lại sản phẩm, KHÔNG tự động ghi đè vào bài viết nếu user chưa xác nhận nhãn bao bì
+        requires_packaging_verification = (creative_mode == "ai_redraw_experimental")
+        if req.post_id and urls and (not requires_packaging_verification or req.ai_redraw_confirmed):
+            crud.update_post_media(conn, req.post_id, urls[0])
+
+        return {
+            "success": True,
+            "job_id": job_id,
+            "provider": actual_provider,
+            "model": actual_model,
+            "ai_generated": bool(variants[0].get("ai_generated", False)) if variants else False,
+            "duration_ms": total_duration_ms,
+            "cost_estimate": actual_cost,
+            "requires_packaging_verification": requires_packaging_verification,
+            "variants": variants,
+            "count": len(variants),
+            "primary_image_url": urls[0] if urls else None,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/images/ai-prompt-assist")
+def ai_prompt_assist_endpoint(req: AiPromptAssistRequest):
+    """
+    Agent viết và tinh chỉnh prompt ảnh thương mại đa ngành trước khi người dùng sinh ảnh.
+    Gọi LLM thật (Gemini 3.6 Flash) nếu GEMINI_API_KEY đã cấu hình và không ở TESTING=1;
+    fallback về prompt builder có cấu trúc khi offline/test.
+    """
+    from services.image_provider import STYLE_PRESETS, build_commercial_prompt
+    style_key = req.style_preset or "studio_minimal"
+    style = STYLE_PRESETS.get(style_key, STYLE_PRESETS["studio_minimal"])
+
+    opts = {
+        "product_name": req.product_name,
+        "brand_name": req.brand_name or "",
+        "industry": req.industry or req.category or "general",
+        "product_description": req.product_description or "",
+        "usp": req.usp or "",
+        "key_message": req.key_message or "",
+        "objective": req.objective or "product_showcase",
+        "style_preset": style_key,
+        "style_presets": req.style_presets or [style_key],
+        "setting": req.setting or "",
+        "aspect_ratio": req.aspect_ratio or "1:1",
+        "character": req.character or "none",
+        "character_details": req.character_details or "",
+        "composition": req.composition or "close_up",
+    }
+    base_prompt, neg_prompt = build_commercial_prompt(opts, backdrop_only=False)
+    llm_used = False
+
+    # Thử dùng Gemini 3.6 Flash thật để nâng cấp câu chữ nghệ thuật chụp ảnh thương mại
+    if os.getenv("TESTING") != "1" and os.getenv("GEMINI_API_KEY", "").strip():
+        try:
+            llm = LLMClient(temperature=0.6, max_retries=1)
+            if llm.is_configured:
+                sys_inst = (
+                    "Bạn là Art Director & Commercial Photography Prompt Engineer chuyên nghiệp. "
+                    "Nhiệm vụ: chuyển đổi thông tin đầu vào thành JSON gồm prompt tiếng Anh nhiếp ảnh thương mại (80-120 từ) "
+                    "và negative_prompt (20-35 từ). Quy tắc bắt buộc: KHÔNG tự thêm chữ/text vào ảnh, "
+                    "KHÔNG thay đổi nhãn/bao bì gốc, KHÔNG tạo ảnh before-after giả."
+                )
+                user_msg = (
+                    f"Thông tin đầu vào: {json.dumps(opts, ensure_ascii=False)}\n"
+                    'Trả về JSON đúng định dạng: {"prompt": "...", "negative_prompt": "..."}'
+                )
+                resp = llm.call_json(system_prompt=sys_inst, user_prompt=user_msg)
+                if isinstance(resp, dict) and resp.get("prompt"):
+                    base_prompt = str(resp["prompt"]).strip()
+                    if resp.get("negative_prompt"):
+                        neg_prompt = str(resp["negative_prompt"]).strip()
+                    llm_used = True
+        except Exception as e_llm:
+            print(f"[WARN] AI prompt assist LLM fallback: {e_llm}")
+
+    return {
+        "success": True,
+        "prompt": base_prompt,
+        "suggested_prompt": base_prompt,
+        "negative_prompt": neg_prompt,
+        "lighting": style.get("lighting"),
+        "style_info": style,
+        "llm_enhanced": llm_used,
+    }
+
+
+@app.get("/api/images/styles")
+def get_image_styles_endpoint():
+    """Lấy toàn bộ danh mục preset đa ngành: phong cách, tỷ lệ, mục tiêu, nhân vật, góc chụp."""
+    from services.image_provider import (
+        STYLE_PRESETS,
+        ASPECT_RATIO_MAP,
+        INDUSTRY_PRESETS,
+        IMAGE_OBJECTIVES,
+        CHARACTER_OPTIONS,
+        COMPOSITION_OPTIONS,
+    )
+    return {
+        "styles": [
+            {
+                "id": k,
+                "name": v["name"],
+                "group": v.get("group", "Chung"),
+                "industries": v.get("industries", ["all"]),
+                "description": v["description"],
+                "lighting": v.get("lighting"),
+                "requires_real_data_upload": bool(v.get("requires_real_data_upload", False)),
+            }
+            for k, v in STYLE_PRESETS.items()
+        ],
+        "aspect_ratios": [
+            {"ratio": k, "width": v[0], "height": v[1], "label": f"{k} ({v[0]}x{v[1]})"}
+            for k, v in ASPECT_RATIO_MAP.items()
+        ],
+        "industries": INDUSTRY_PRESETS,
+        "objectives": IMAGE_OBJECTIVES,
+        "characters": CHARACTER_OPTIONS,
+        "compositions": COMPOSITION_OPTIONS,
+    }
+
+
+@app.get("/api/images/providers/status")
+def get_image_providers_status_endpoint():
+    """Trả về trạng thái cấu hình thật của các Image Providers, biến môi trường còn thiếu và ước tính chi phí."""
+    from services.image_provider import image_manager
+    conn = get_connection()
+    try:
+        status = image_manager.get_providers_status()
+        status["today_jobs_used"] = crud.count_today_image_jobs(conn)
+        return status
+    finally:
+        conn.close()
+
+
+@app.get("/api/images/jobs")
+def list_image_jobs_endpoint(
+    campaign_id: Optional[int] = Query(None),
+    post_id: Optional[int] = Query(None),
+    limit: int = Query(30),
+):
+    """Lấy lịch sử các tác vụ sinh ảnh kèm prompt đã gửi, provider, model, chi phí và thời gian."""
+    conn = get_connection()
+    try:
+        return crud.list_image_generation_jobs(conn, campaign_id=campaign_id, post_id=post_id, limit=limit)
+    finally:
+        conn.close()
+
+
+@app.get("/api/images/jobs/{job_id}")
+def get_image_job_endpoint(job_id: int):
+    """Lấy chi tiết và tiến độ thực tế (kèm % từ BackgroundJobWorker) của tác vụ sinh ảnh."""
+    conn = get_connection()
+    try:
+        job = crud.get_image_generation_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job sinh ảnh.")
+        rt = job_worker.get_by_db_id("image", job_id)
+        if rt:
+            job["progress_pct"] = rt["progress_pct"]
+            job["stage_message"] = rt["stage_message"]
+            job["job_key"] = rt["job_key"]
+            if rt.get("result"):
+                job["runtime_result"] = rt["result"]
+        else:
+            job["progress_pct"] = 100 if job.get("status") == "succeeded" else (0 if job.get("status") == "queued" else 50)
+        return job
+    finally:
+        conn.close()
+
+
+@app.post("/api/images/jobs/{job_id}/cancel")
+def cancel_image_job_endpoint(job_id: int):
+    """Hủy một tác vụ sinh ảnh đang chạy hoặc đánh dấu hủy trong DB."""
+    from services.image_provider import image_manager
+    conn = get_connection()
+    try:
+        job = crud.get_image_generation_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy job sinh ảnh.")
+        if job.get("status") in ("succeeded", "failed", "cancelled"):
+            return {"success": False, "job_id": job_id, "status": job["status"], "message": f"Job đã ở trạng thái '{job['status']}', không thể hủy."}
+        job_worker.cancel_job(f"image_{job_id}")
+        image_manager.cancel_job(job_id)
+        crud.cancel_image_generation_job(conn, job_id)
+        return {"success": True, "job_id": job_id, "status": "cancelled", "message": "Đã gửi yêu cầu hủy job sinh ảnh."}
+    finally:
+        conn.close()
+
+
+@app.get("/api/media/assets")
+def get_media_assets_endpoint(
+    request: Request,
+    campaign_id: Optional[int] = Query(None),
+    post_id: Optional[int] = Query(None),
+    asset_type: Optional[str] = Query(None),
+    owner_id: Optional[str] = Query(None),
+    limit: int = Query(50),
+):
+    """Lấy danh sách tài nguyên Media Assets (kiểm tra quyền truy cập theo JWT / vai trò & owner_id)."""
+    actor = _get_current_actor(request)
+    actor_role = (actor.get("role") or "").strip().lower()
+    actor_id = (actor.get("user_id") or "").strip()
+    restricted_owner = None
+    if actor_role == "content creator" and actor_id:
+        allowed_owners = {x for x in (actor_id, (actor.get("username") or "").strip()) if x}
+        if owner_id and owner_id.strip() not in allowed_owners:
+            raise HTTPException(
+                status_code=403,
+                detail="Content Creator chỉ được xem tài nguyên do chính mình tạo hoặc tài nguyên dùng chung.",
+            )
+        restricted_owner = actor_id
+
+    conn = get_connection()
+    try:
+        assets = crud.get_media_assets(
+            conn,
+            campaign_id=campaign_id,
+            post_id=post_id,
+            asset_type=asset_type,
+            owner_id=owner_id,
+            restricted_to_owner=restricted_owner,
+            limit=limit,
+        )
+        return assets
+    finally:
+        conn.close()
+
+
+@app.get("/api/videos/templates")
+def get_video_templates_and_status_endpoint():
+    """Lấy toàn bộ cấu hình Video Studio v3.1 (templates, tỷ lệ, thời lượng, giọng đọc TTS, trạng thái Video AI 2B, thư viện BGM)."""
+    from services.video.short_video_producer import (
+        VIDEO_TEMPLATES, VIDEO_ASPECT_RATIOS, DURATION_PRESETS, CAMERA_MOTIONS, TRANSITIONS, BGM_DIR
+    )
+    from services.video.tts_provider import tts_manager
+    from services.video.video_ai_provider import video_ai_manager
+
+    bgm_files = []
+    if os.path.exists(BGM_DIR):
+        for fn in sorted(os.listdir(BGM_DIR)):
+            if fn.lower().endswith((".mp3", ".wav", ".m4a", ".ogg")):
+                bgm_files.append({"name": fn, "url": f"/media/bgm/{fn}"})
+
+    conn = get_connection()
+    try:
+        today_jobs = crud.count_today_video_jobs(conn)
+    finally:
+        conn.close()
+
+    ai_status = video_ai_manager.get_status()
+    ai_status["today_jobs_used"] = today_jobs
+
+    return {
+        "templates": VIDEO_TEMPLATES,
+        "aspect_ratios": [
+            {"ratio": k, "width": v[0], "height": v[1], "label": f"{k} ({v[0]}x{v[1]})"}
+            for k, v in VIDEO_ASPECT_RATIOS.items()
+        ],
+        "durations": DURATION_PRESETS,
+        "camera_motions": CAMERA_MOTIONS,
+        "transitions": TRANSITIONS,
+        "tts": tts_manager.get_status(),
+        "video_ai": ai_status,
+        "bgm_library": bgm_files,
+    }
+
+
+@app.post("/api/videos/script")
+def generate_video_script_v31_endpoint(req: VideoScriptRequest):
+    """Bước 2 (Phase 2A): Sinh kịch bản 3–10 cảnh kèm mô tả hình ảnh độc lập (visual_prompt), góc máy, chuyển động, thời lượng."""
+    from services.video.short_video_producer import generate_video_script
+    conn = get_connection()
+    try:
+        title = req.title or ""
+        content = req.content or ""
+        prod_name = req.product_name or ""
+        channel = req.channel or "TikTok"
+        if req.post_id:
+            p = crud.get_post_by_id(conn, req.post_id)
+            if p:
+                title = title or p.get("title", "")
+                content = content or p.get("content", "")
+                channel = req.channel or p.get("channel") or "TikTok"
+                if p.get("campaign_id") and not prod_name:
+                    camp = crud.get_campaign_by_id(conn, p["campaign_id"])
+                    prod_name = (camp or {}).get("product_name") or (camp or {}).get("name") or ""
+
+        scenes = generate_video_script(
+            post_title=title,
+            post_content=content,
+            product_name=prod_name,
+            channel=channel,
+            target_duration_sec=req.target_duration_sec,
+            template_id=req.template_id or "product_ad",
+            industry=req.industry or "general",
+            scene_count=req.scene_count,
+        )
+        return {
+            "success": True,
+            "post_id": req.post_id,
+            "template_id": req.template_id,
+            "target_duration_sec": req.target_duration_sec,
+            "scenes_count": len(scenes),
+            "script_scenes": scenes,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/videos/scenes/generate-visual")
+def generate_video_scene_visuals_endpoint(req: VideoSceneVisualRequest):
+    """Bước 3 (Phase 2A): Sinh ảnh AI thật (dùng Phase 1 Image Provider — Cloudflare FLUX / Composite) cho 1 cảnh hoặc toàn bộ cảnh."""
+    from services.image_provider import image_manager, ImageProviderError
+    prod_path = _safe_resolve_media_path(req.product_image_url) if req.product_image_url else None
+
+    target_indices = (
+        [req.scene_index]
+        if req.scene_index is not None and 0 <= req.scene_index < len(req.scenes)
+        else list(range(len(req.scenes)))
+    )
+
+    updated_scenes = [dict(sc) for sc in req.scenes]
+    generated_count = 0
+    errors: List[str] = []
+
+    conn = get_connection()
+    try:
+        for idx in target_indices:
+            sc = updated_scenes[idx]
+            # Khi tạo hàng loạt, bỏ qua cảnh đã có hình sẵn trừ khi chỉ định rõ scene_index
+            if req.scene_index is None and sc.get("media_url"):
+                continue
+            opts = {
+                "product_name": req.product_name or "Sản phẩm thương mại",
+                "product_image_path": prod_path,
+                "industry": req.industry or "general",
+                "style_preset": req.style_preset or "studio_minimal",
+                "aspect_ratio": req.aspect_ratio or "9:16",
+                "prompt": sc.get("visual_prompt") or sc.get("visual_text") or f"Commercial shot for {req.product_name}",
+                "include_text": False,
+                "allow_local_fallback": bool(req.allow_local_fallback),
+                "post_id": req.post_id,
+                "campaign_id": req.campaign_id,
+            }
+            try:
+                variants = image_manager.generate_image_variants(opts, variants_count=1, provider_name=req.provider or "auto")
+                v = variants[0]
+                sc["media_url"] = v["image_url"]
+                sc["media_path"] = v["file_path"]
+                sc["media_type"] = "image"
+                sc["ai_generated"] = bool(v.get("ai_generated", False))
+                sc["visual_provider"] = v.get("provider")
+                generated_count += 1
+
+                crud.create_media_asset(
+                    conn,
+                    asset_type="video_scene_visual",
+                    file_path=v.get("file_path", ""),
+                    file_url=v.get("image_url", ""),
+                    file_size_bytes=os.path.getsize(v["file_path"]) if os.path.exists(v.get("file_path", "")) else 0,
+                    aspect_ratio=req.aspect_ratio or "9:16",
+                    width=v.get("width", 1080),
+                    height=v.get("height", 1920),
+                    ai_generated=bool(v.get("ai_generated", False)),
+                    provider=v.get("provider"),
+                    model=v.get("model"),
+                    prompt=v.get("prompt_used"),
+                    campaign_id=req.campaign_id,
+                    post_id=req.post_id,
+                    compliance_status="approved",
+                )
+            except ImageProviderError as pe:
+                errors.append(f"Cảnh {idx + 1}: {pe.message}")
+            except Exception as exc:
+                errors.append(f"Cảnh {idx + 1}: {exc}")
+
+        return {
+            "success": generated_count > 0 or len(errors) == 0,
+            "generated_count": generated_count,
+            "scenes": updated_scenes,
+            "errors": errors,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/videos/upload-media")
+async def upload_video_studio_media_endpoint(
+    file: UploadFile = File(...),
+    media_kind: str = Form("scene_media"),  # scene_media (image/video) | bgm (audio) | logo (image)
+    campaign_id: Optional[int] = Form(None),
+    rights_confirmed: bool = Form(True),
+):
+    """Upload ảnh/clip thật cho từng cảnh, logo hoặc nhạc nền có bản quyền vào Video Studio."""
+    if media_kind == "bgm" and not rights_confirmed:
+        raise HTTPException(status_code=400, detail="Vui lòng xác nhận nhạc nền tải lên có quyền sử dụng hợp pháp.")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Tệp tải lên rỗng.")
+
+    orig_name = os.path.basename(file.filename or "upload.bin")
+    ext = orig_name.rsplit(".", 1)[-1].lower() if "." in orig_name else ""
+
+    if media_kind == "bgm":
+        if ext not in ("mp3", "wav", "m4a", "ogg"):
+            raise HTTPException(status_code=400, detail="Nhạc nền chỉ chấp nhận định dạng MP3, WAV, M4A, OGG.")
+        if len(content) > 15 * 1024 * 1024:
+            raise HTTPException(status_code=400, detail="Nhạc nền vượt quá giới hạn 15MB.")
+        target_dir = os.path.join(MEDIA_ROOT, "bgm")
+        os.makedirs(target_dir, exist_ok=True)
+        safe_name = f"bgm_{int(time.time() * 1000)}_{abs(hash(orig_name)) % 10000}.{ext}"
+        dest = os.path.join(target_dir, safe_name)
+        with open(dest, "wb") as f:
+            f.write(content)
+        return {"success": True, "media_kind": "bgm", "media_type": "audio", "file_url": f"/media/bgm/{safe_name}", "file_path": dest, "filename": orig_name}
+
+    # Image or Video clip cho cảnh / logo
+    is_video = ext in ("mp4", "mov", "webm")
+    is_image = ext in ("png", "jpg", "jpeg", "webp")
+    if not (is_video or is_image):
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ ảnh (PNG, JPG, WEBP) hoặc video clip (MP4, MOV, WEBM).")
+    if len(content) > (50 * 1024 * 1024 if is_video else 10 * 1024 * 1024):
+        raise HTTPException(status_code=400, detail="Dung lượng tệp vượt quá giới hạn cho phép (10MB ảnh / 50MB video).")
+
+    w, h = 1080, 1920
+    if is_image:
+        import io as _io
+        from PIL import Image as _PILImage
+        try:
+            with _PILImage.open(_io.BytesIO(content)) as im:
+                im.verify()
+            with _PILImage.open(_io.BytesIO(content)) as im2:
+                w, h = im2.size
+        except Exception:
+            raise HTTPException(status_code=400, detail="Tệp ảnh không hợp lệ (kiểm tra magic bytes thất bại).")
+
+    sub = "video_clips" if is_video else "video_scenes"
+    target_dir = os.path.join(MEDIA_ROOT, sub)
+    os.makedirs(target_dir, exist_ok=True)
+    safe_name = f"{media_kind}_{int(time.time() * 1000)}_{abs(hash(orig_name)) % 100000}.{ext}"
+    dest = os.path.join(target_dir, safe_name)
+    with open(dest, "wb") as f:
+        f.write(content)
+    url = f"/media/{sub}/{safe_name}"
+
+    conn = get_connection()
+    try:
+        asset_id = crud.create_media_asset(
+            conn,
+            asset_type="video_clip_upload" if is_video else "video_scene_image",
+            file_path=dest,
+            file_url=url,
+            file_size_bytes=len(content),
+            mime_type=file.content_type or ("video/mp4" if is_video else "image/png"),
+            width=w,
+            height=h,
+            ai_generated=False,
+            provider="user_upload",
+            campaign_id=campaign_id,
+            compliance_status="approved",
+        )
+        return {
+            "success": True,
+            "asset_id": asset_id,
+            "media_kind": media_kind,
+            "media_type": "video" if is_video else "image",
+            "file_url": url,
+            "file_path": dest,
+            "filename": orig_name,
+            "width": w,
+            "height": h,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/videos/assemble")
+def assemble_video_v31_endpoint(req: VideoAssembleRequest):
+    """
+    Bước 4–5 (Phase 2A): Dựng hoàn chỉnh video nhiều cảnh bằng FFmpeg (Ken Burns + xfade + phụ đề vùng an toàn
+    + TTS đa adapter + nhạc nền BGM + xuất SRT), hoặc render lại riêng 1 cảnh (`rerender_only_scene_index`).
+    """
+    from services.video.short_video_producer import assemble_video_project
+    conn = get_connection()
+    try:
+        # 1. Kiểm duyệt Brand Auditor toàn bộ lời thoại, phụ đề, chữ hiển thị và CTA (Quy tắc A3.12)
+        all_texts: List[str] = [req.cta_end_text or ""]
+        for sc in req.scenes:
+            all_texts.extend([
+                str(sc.get("voiceover_text") or ""),
+                str(sc.get("subtitle_text") or ""),
+                str(sc.get("visual_text") or ""),
+            ])
+        viol = _audit_visual_texts(conn, all_texts)
+        if viol:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "BRAND_COMPLIANCE_BLOCKED",
+                    "message": f"Nội dung kịch bản/phụ đề video vi phạm tiêu chuẩn thương hiệu: '{viol.get('offending_text')}'. Gợi ý: {viol.get('suggested_fix')}",
+                    "violation": viol,
+                },
+            )
+
+        # 2. Giải mã an toàn đường dẫn media cho từng cảnh (chống path traversal)
+        resolved_scenes: List[Dict[str, Any]] = []
+        for idx, sc in enumerate(req.scenes):
+            sc_copy = dict(sc)
+            sc_copy.setdefault("scene_id", f"sc_{idx + 1}")
+            sc_copy.setdefault("scene_index", idx + 1)
+            if sc_copy.get("media_url"):
+                sc_copy["media_path"] = _safe_resolve_media_path(sc_copy["media_url"])
+            elif sc_copy.get("media_path"):
+                # Đảm bảo media_path cũng nằm trong MEDIA_ROOT
+                real_base = os.path.realpath(MEDIA_ROOT)
+                real_cand = os.path.realpath(str(sc_copy["media_path"]))
+                if not real_cand.startswith(real_base + os.sep):
+                    raise HTTPException(status_code=400, detail="Đường dẫn media cảnh nằm ngoài phạm vi cho phép.")
+            resolved_scenes.append(sc_copy)
+
+        bgm_path = _safe_resolve_media_path(req.bgm_url) if req.bgm_url else None
+        logo_path = _safe_resolve_media_path(req.brand_logo_url) if req.brand_logo_url else None
+        project_key = req.project_key or (f"post_{req.post_id}_{int(time.time()) % 100000}" if req.post_id else f"vid_{int(time.time())}")
+        total_dur = sum(max(1.0, float(s.get("duration_sec", 4.0))) for s in resolved_scenes)
+
+        job_id = crud.create_video_generation_job(
+            conn,
+            provider="ffmpeg_2a",
+            mode="assembly_2a",
+            campaign_id=req.campaign_id,
+            post_id=req.post_id,
+            owner_id=req.owner_id,
+            project_key=project_key,
+            model="ffmpeg-kenburns-v3.1",
+            aspect_ratio=req.aspect_ratio or "9:16",
+            duration_target_sec=total_dur,
+            scenes_json=json.dumps([{k: v for k, v in s.items() if k != "media_path"} for s in resolved_scenes], ensure_ascii=False),
+            options_json=json.dumps({
+                "voice_id": req.voice_id, "voice_speed": req.voice_speed,
+                "enable_tts": req.enable_tts, "bgm_volume": req.bgm_volume,
+                "burn_subtitles": req.burn_subtitles,
+                "rerender_only_scene_index": req.rerender_only_scene_index,
+            }, ensure_ascii=False),
+            ai_generated=any(bool(s.get("ai_generated")) for s in resolved_scenes),
+            cost_estimate=0.0,
+            status="queued" if req.async_mode else "running",
+        )
+
+        if req.async_mode:
+            def _bg_assemble_task(progress_cb, cancel_ev):
+                progress_cb(15, f"Đang dựng {len(resolved_scenes)} phân cảnh bằng FFmpeg...")
+                t_bg = time.time()
+                bg_conn = get_connection()
+                try:
+                    crud.update_video_generation_job(bg_conn, job_id, "running")
+                    res_bg = assemble_video_project(
+                        project_key=project_key,
+                        scenes=resolved_scenes,
+                        aspect_ratio=req.aspect_ratio or "9:16",
+                        voice_id=req.voice_id or "female_warm",
+                        voice_speed=req.voice_speed,
+                        pause_between_scenes_sec=req.pause_between_scenes_sec,
+                        enable_tts=bool(req.enable_tts and os.getenv("TESTING") != "1"),
+                        bgm_path=bgm_path,
+                        bgm_volume=req.bgm_volume,
+                        burn_subtitles=req.burn_subtitles,
+                        brand_logo_path=logo_path,
+                        cta_end_text=req.cta_end_text or "",
+                        require_real_media=req.require_real_media,
+                        rerender_only_scene_index=req.rerender_only_scene_index,
+                    )
+                    dur_bg = int((time.time() - t_bg) * 1000)
+                    if cancel_ev.is_set():
+                        crud.update_video_generation_job(bg_conn, job_id, "cancelled", error_message="Đã hủy theo yêu cầu", duration_ms=dur_bg)
+                        return {"success": False, "status": "cancelled", "job_id": job_id}
+                    if not res_bg.get("success"):
+                        crud.update_video_generation_job(bg_conn, job_id, "failed", error_message=res_bg.get("message"), duration_ms=dur_bg)
+                        raise RuntimeError(res_bg.get("message") or "Lỗi dựng video FFmpeg")
+                    progress_cb(90, "Đang lưu MP4 & SRT vào Media Assets...")
+                    crud.update_video_generation_job(
+                        bg_conn, job_id, "succeeded",
+                        output_video_url=res_bg["video_url"], output_video_path=res_bg["video_path"],
+                        output_srt_url=res_bg["srt_url"], output_srt_path=res_bg["srt_path"],
+                        audio_status=res_bg.get("audio_status", "unknown"), duration_ms=dur_bg,
+                    )
+                    crud.create_media_asset(
+                        bg_conn,
+                        asset_type="generated_video",
+                        file_path=res_bg["video_path"],
+                        file_url=res_bg["video_url"],
+                        file_size_bytes=res_bg.get("file_size_bytes", 0),
+                        mime_type="video/mp4",
+                        aspect_ratio=res_bg["aspect_ratio"],
+                        width=res_bg["width"],
+                        height=res_bg["height"],
+                        ai_generated=any(bool(s.get("ai_generated")) for s in resolved_scenes),
+                        provider="ffmpeg_2a",
+                        model="ffmpeg-kenburns-v3.1",
+                        owner_id=req.owner_id,
+                        campaign_id=req.campaign_id,
+                        post_id=req.post_id,
+                        compliance_status="approved",
+                    )
+                    res_bg["job_id"] = job_id
+                    res_bg["duration_ms"] = dur_bg
+                    return res_bg
+                except Exception as exc_bg:
+                    crud.update_video_generation_job(bg_conn, job_id, "failed", error_message=str(exc_bg), duration_ms=int((time.time() - t_bg) * 1000))
+                    raise
+                finally:
+                    bg_conn.close()
+
+            st = job_worker.submit_job(
+                job_type="video",
+                worker_fn=_bg_assemble_task,
+                job_key=f"video_{job_id}",
+                db_job_id=job_id,
+            )
+            return {
+                "success": True,
+                "async_mode": True,
+                "job_id": job_id,
+                "job_key": st.job_key,
+                "status": st.status,
+                "progress_pct": st.progress_pct,
+                "stage_message": st.stage_message,
+            }
+
+        t0 = time.time()
+        try:
+            res = assemble_video_project(
+                project_key=project_key,
+                scenes=resolved_scenes,
+                aspect_ratio=req.aspect_ratio or "9:16",
+                voice_id=req.voice_id or "female_warm",
+                voice_speed=req.voice_speed,
+                pause_between_scenes_sec=req.pause_between_scenes_sec,
+                enable_tts=bool(req.enable_tts and os.getenv("TESTING") != "1"),
+                bgm_path=bgm_path,
+                bgm_volume=req.bgm_volume,
+                burn_subtitles=req.burn_subtitles,
+                brand_logo_path=logo_path,
+                cta_end_text=req.cta_end_text or "",
+                require_real_media=req.require_real_media,
+                rerender_only_scene_index=req.rerender_only_scene_index,
+            )
+        except Exception as exc:
+            crud.update_video_generation_job(conn, job_id, "failed", error_message=str(exc), duration_ms=int((time.time() - t0) * 1000))
+            raise HTTPException(status_code=500, detail={"code": "ASSEMBLY_ERROR", "message": str(exc), "job_id": job_id})
+
+        if not res.get("success"):
+            crud.update_video_generation_job(conn, job_id, "failed", error_message=res.get("message"), duration_ms=int((time.time() - t0) * 1000))
+            raise HTTPException(status_code=400, detail={**res, "job_id": job_id})
+
+        dur_ms = int((time.time() - t0) * 1000)
+        crud.update_video_generation_job(
+            conn,
+            job_id,
+            "succeeded",
+            output_video_url=res["video_url"],
+            output_video_path=res["video_path"],
+            output_srt_url=res["srt_url"],
+            output_srt_path=res["srt_path"],
+            audio_status=res.get("audio_status", "unknown"),
+            duration_ms=dur_ms,
+        )
+
+        crud.create_media_asset(
+            conn,
+            asset_type="generated_video",
+            file_path=res["video_path"],
+            file_url=res["video_url"],
+            file_size_bytes=res.get("file_size_bytes", 0),
+            mime_type="video/mp4",
+            aspect_ratio=res["aspect_ratio"],
+            width=res["width"],
+            height=res["height"],
+            ai_generated=any(bool(s.get("ai_generated")) for s in resolved_scenes),
+            provider="ffmpeg_2a",
+            model="ffmpeg-kenburns-v3.1",
+            campaign_id=req.campaign_id,
+            post_id=req.post_id,
+            compliance_status="approved",
+        )
+
+        res["job_id"] = job_id
+        res["duration_ms"] = dur_ms
+        return res
+    finally:
+        conn.close()
+
+
+@app.post("/api/videos/ai-clip")
+def generate_video_ai_clip_2b_endpoint(req: VideoAiClipRequest):
+    """
+    Phase 2B: Gọi Video AI Provider (Runway / Veo / Kling) sinh clip text-to-video / image-to-video.
+    Nếu chưa cấu hình key -> trả lỗi cấu hình minh bạch (HTTP 503) kèm gợi ý dùng Phase 2A.
+    """
+    from services.video.video_ai_provider import video_ai_manager, VideoProviderError, VideoProviderNotConfiguredError
+    conn = get_connection()
+    try:
+        max_daily = int(os.getenv("MAX_DAILY_VIDEO_JOBS", "50"))
+        if crud.count_today_video_jobs(conn, owner_id=req.owner_id) >= max_daily:
+            raise HTTPException(status_code=429, detail={"code": "DAILY_QUOTA_EXCEEDED", "message": f"Đã chạm hạn mức {max_daily} video job/ngày."})
+
+        img_path = _safe_resolve_media_path(req.image_url) if req.image_url else None
+        est = video_ai_manager.estimate_cost(req.provider, req.duration_sec)
+        job_id = crud.create_video_generation_job(
+            conn,
+            provider=req.provider,
+            mode="ai_video_2b",
+            campaign_id=req.campaign_id,
+            post_id=req.post_id,
+            owner_id=req.owner_id,
+            aspect_ratio=req.aspect_ratio,
+            duration_target_sec=req.duration_sec,
+            script_json=json.dumps({"prompt": req.prompt}, ensure_ascii=False),
+            ai_generated=True,
+            cost_estimate=est["cost_estimate_usd"],
+            status="queued" if req.async_mode else "running",
+        )
+
+        if req.async_mode:
+            def _bg_video_ai_task(progress_cb, cancel_ev):
+                progress_cb(15, f"Đang gửi yêu cầu sinh clip tới {req.provider}...")
+                t_bg = time.time()
+                bg_conn = get_connection()
+                try:
+                    crud.update_video_generation_job(bg_conn, job_id, "running")
+                    res_bg = video_ai_manager.generate_ai_clip(
+                        provider_id=req.provider,
+                        prompt=req.prompt,
+                        duration_sec=req.duration_sec,
+                        aspect_ratio=req.aspect_ratio,
+                        image_path=img_path,
+                        job_id=job_id,
+                    )
+                    crud.update_video_generation_job(
+                        bg_conn, job_id, "succeeded",
+                        output_video_url=res_bg["clip_url"], output_video_path=res_bg["clip_path"],
+                        model=res_bg.get("model"),
+                        cost_estimate=res_bg.get("cost_estimate", est["cost_estimate_usd"]),
+                        duration_ms=res_bg.get("duration_ms", int((time.time() - t_bg) * 1000)),
+                    )
+                    res_bg["job_id"] = job_id
+                    return res_bg
+                except Exception as exc_bg:
+                    crud.update_video_generation_job(bg_conn, job_id, "failed", error_message=str(exc_bg), duration_ms=int((time.time() - t_bg) * 1000))
+                    raise
+                finally:
+                    bg_conn.close()
+
+            st = job_worker.submit_job(
+                job_type="video_ai",
+                worker_fn=_bg_video_ai_task,
+                job_key=f"video_{job_id}",
+                db_job_id=job_id,
+                cancel_hook=lambda: video_ai_manager.cancel_job(job_id),
+            )
+            return {
+                "success": True,
+                "async_mode": True,
+                "job_id": job_id,
+                "job_key": st.job_key,
+                "status": st.status,
+                "progress_pct": st.progress_pct,
+                "stage_message": st.stage_message,
+                "cost_estimate_usd": est["cost_estimate_usd"],
+            }
+
+        t0 = time.time()
+        try:
+            res = video_ai_manager.generate_ai_clip(
+                provider_id=req.provider,
+                prompt=req.prompt,
+                duration_sec=req.duration_sec,
+                aspect_ratio=req.aspect_ratio,
+                image_path=img_path,
+                job_id=job_id,
+            )
+        except VideoProviderNotConfiguredError as nce:
+            crud.update_video_generation_job(conn, job_id, "failed", error_message=nce.message, duration_ms=int((time.time() - t0) * 1000))
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": nce.code,
+                    "message": nce.message,
+                    "missing_env_var": nce.env_var,
+                    "recommended_mode": "assembly_2a",
+                    "cost_estimate_usd": est["cost_estimate_usd"],
+                    "job_id": job_id,
+                },
+            )
+        except VideoProviderError as vpe:
+            crud.update_video_generation_job(conn, job_id, "failed", error_message=vpe.message, duration_ms=int((time.time() - t0) * 1000))
+            raise HTTPException(status_code=vpe.http_status, detail={"code": vpe.code, "message": vpe.message, "job_id": job_id})
+
+        crud.update_video_generation_job(
+            conn,
+            job_id,
+            "succeeded",
+            output_video_url=res["clip_url"],
+            output_video_path=res["clip_path"],
+            model=res.get("model"),
+            cost_estimate=res.get("cost_estimate", est["cost_estimate_usd"]),
+            duration_ms=res.get("duration_ms", 0),
+        )
+        res["job_id"] = job_id
+        return res
+    finally:
+        conn.close()
+
+
+@app.get("/api/videos/jobs")
+def list_video_jobs_endpoint(campaign_id: Optional[int] = Query(None), post_id: Optional[int] = Query(None), limit: int = Query(30)):
+    conn = get_connection()
+    try:
+        return crud.list_video_generation_jobs(conn, campaign_id=campaign_id, post_id=post_id, limit=limit)
+    finally:
+        conn.close()
+
+
+@app.get("/api/videos/jobs/{job_id}")
+def get_video_job_endpoint(job_id: int):
+    conn = get_connection()
+    try:
+        job = crud.get_video_generation_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy video job.")
+        rt = job_worker.get_job(f"video_{job_id}")
+        if rt:
+            job["progress_pct"] = rt["progress_pct"]
+            job["stage_message"] = rt["stage_message"]
+            job["job_key"] = rt["job_key"]
+            if rt.get("result"):
+                job["runtime_result"] = rt["result"]
+        else:
+            job["progress_pct"] = 100 if job.get("status") == "succeeded" else (0 if job.get("status") == "queued" else 50)
+        return job
+    finally:
+        conn.close()
+
+
+@app.post("/api/videos/jobs/{job_id}/cancel")
+def cancel_video_job_endpoint(job_id: int):
+    from services.video.video_ai_provider import video_ai_manager
+    conn = get_connection()
+    try:
+        job = crud.get_video_generation_job(conn, job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Không tìm thấy video job.")
+        if job.get("status") in ("succeeded", "failed", "cancelled"):
+            return {"success": False, "job_id": job_id, "status": job["status"]}
+        job_worker.cancel_job(f"video_{job_id}")
+        video_ai_manager.cancel_job(job_id)
+        crud.cancel_video_generation_job(conn, job_id)
+        return {"success": True, "job_id": job_id, "status": "cancelled", "message": "Đã hủy video job."}
+    finally:
+        conn.close()
+
+
+@app.get("/api/jobs")
+def list_background_jobs_endpoint(job_type: Optional[str] = Query(None), limit: int = Query(30)):
+    """Liệt kê các tác vụ nền đang/đã chạy trong BackgroundJobWorker."""
+    return job_worker.list_jobs(job_type=job_type, limit=limit)
+
+
+@app.get("/api/jobs/{job_key}")
+def get_background_job_endpoint(job_key: str):
+    """Polling tiến độ thực 0-100% và kết quả của tác vụ nền (image / video / video_ai / koc_audit)."""
+    st = job_worker.get_job(job_key)
+    if not st:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy tác vụ nền '{job_key}'.")
+    return st
+
+
+@app.post("/api/jobs/{job_key}/cancel")
+def cancel_background_job_endpoint(job_key: str):
+    """Hủy tác vụ nền theo job_key."""
+    ok = job_worker.cancel_job(job_key)
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy tác vụ nền '{job_key}'.")
+    return {"success": True, "job_key": job_key, "status": "cancelled", "message": "Đã gửi lệnh hủy tác vụ nền."}
+
+
+@app.post("/api/posts/{post_id}/generate-script")
+def generate_post_script_endpoint(post_id: int):
+    """[Tương thích ngược v3.0] Bước 1: Tạo kịch bản phân cảnh (Hook -> Vấn đề -> Giải pháp -> CTA) trước khi dựng video."""
+    from services.video.short_video_producer import generate_video_script
+    conn = get_connection()
+    try:
+        p = crud.get_post_by_id(conn, post_id)
+        if not p:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài viết.")
+        camp = crud.get_campaign_by_id(conn, p.get("campaign_id")) if p.get("campaign_id") else None
+        scenes = generate_video_script(
+            post_title=p.get("title", ""),
+            post_content=p.get("content", ""),
+            product_name=(camp or {}).get("product_name") or (camp or {}).get("name") or "",
+            channel=p.get("channel") or "TikTok",
+            target_duration_sec=15,
+        )
+        return {"success": True, "post_id": post_id, "script_scenes": scenes}
+    finally:
+        conn.close()
+
+
 @app.post("/api/posts/{post_id}/generate-video")
 def generate_post_video_endpoint(post_id: int, req: Optional[GenerateVideoRequest] = None):
-    """Tự động dựng video ngắn 9:16 (1080x1920) mp4 kèm giọng đọc AI và phụ đề cho bài viết."""
+    """[Tương thích ngược v3.0] Tự động dựng video ngắn 9:16 (1080x1920) mp4 kèm giọng đọc AI và phụ đề cho bài viết."""
     conn = get_connection()
     try:
         p = crud.get_post_by_id(conn, post_id)
@@ -536,11 +2414,13 @@ def generate_post_video_endpoint(post_id: int, req: Optional[GenerateVideoReques
         scenes = req.script_scenes if req else None
         base_txt = (req.base_text if req and req.base_text else None) or p.get("content", "")
 
-        video_res = produce_short_video(post_id=post_id, script_scenes=scenes, base_text=base_txt)
-
-        # Cập nhật media_url của bài viết trỏ đến video vừa tạo
-        crud.update_post_content(
-            conn, post_id, p.get("title", ""), p.get("content", ""), video_res["video_url"]
+        video_res = produce_short_video(
+            post_id=post_id,
+            script_scenes=scenes,
+            base_text=base_txt,
+            aspect_ratio=(req.aspect_ratio if req and req.aspect_ratio else "9:16"),
+            voice_id=(req.voice_id if req and req.voice_id else "female_warm"),
+            voice_speed=(req.voice_speed if req and req.voice_speed else 1.0),
         )
         return video_res
     finally:
@@ -550,23 +2430,59 @@ def generate_post_video_endpoint(post_id: int, req: Optional[GenerateVideoReques
 @app.post("/api/video/audit-koc")
 async def audit_koc_video_endpoint(
     video: UploadFile = File(...),
-    campaign_id: int = Form(1)
+    campaign_id: int = Form(1),
+    async_mode: bool = Form(False),
 ):
-    """Kiểm duyệt video KOC theo mốc giây: bóc băng, quét vi phạm pháp luật và gợi ý thu âm lại."""
-    dest_path = os.path.join(UPLOAD_KOC_DIR, f"{int(time.time())}_{video.filename}")
+    """Kiểm duyệt video KOC theo mốc giây bằng STT thật (chạy non-blocking qua threadpool hoặc BackgroundJobWorker)."""
+    orig = os.path.basename(video.filename or "koc_upload.mp4")
+    ext = orig.rsplit(".", 1)[-1].lower() if "." in orig else "mp4"
+    if ext not in ("mp4", "mov", "webm", "mkv", "wav", "mp3", "m4a"):
+        raise HTTPException(status_code=400, detail="Định dạng video/audio KOC không hợp lệ (hỗ trợ MP4, MOV, WEBM, MP3, WAV).")
+    content = await video.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Tệp video tải lên rỗng.")
+    if len(content) > 100 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Dung lượng video KOC vượt quá 100MB.")
+
+    safe_name = f"koc_{int(time.time() * 1000)}_{abs(hash(orig)) % 100000}.{ext}"
+    dest_path = os.path.join(UPLOAD_KOC_DIR, safe_name)
     with open(dest_path, "wb") as buffer:
-        content = await video.read()
         buffer.write(content)
 
-    report = audit_koc_video(video_path=dest_path, campaign_id=campaign_id)
+    if async_mode:
+        def _bg_koc_task(progress_cb, cancel_ev):
+            progress_cb(20, "Đang tách âm thanh WAV 16kHz & bóc băng giọng nói KOC...")
+            rep = audit_koc_video(video_path=dest_path, campaign_id=campaign_id)
+            progress_cb(95, "Hoàn tất rà soát tuân thủ 3 lớp.")
+            return rep
+
+        st = job_worker.submit_job(job_type="koc_audit", worker_fn=_bg_koc_task)
+        return {
+            "success": True,
+            "async_mode": True,
+            "job_key": st.job_key,
+            "status": st.status,
+            "progress_pct": st.progress_pct,
+            "stage_message": st.stage_message,
+        }
+
+    # Không bao giờ chặn event loop chính của FastAPI/Uvicorn
+    report = await asyncio.to_thread(audit_koc_video, video_path=dest_path, campaign_id=campaign_id)
     return report
 
 
 @app.post("/api/posts/{post_id}/publish-now")
-def publish_post_now_endpoint(post_id: int):
-    """Xuất bản ngay lập tức bài viết lên Facebook Page/Reels hoặc YouTube Shorts."""
-    res = publish_post_now(post_id)
-    return res
+def publish_post_now_endpoint(post_id: int, force: bool = Query(False)):
+    """Xuất bản ngay lập tức bài viết lên Facebook Page/Reels hoặc YouTube Shorts (yêu cầu Approved)."""
+    try:
+        return publish_post_now(post_id, force=force)
+    except PermissionError as pe:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "POST_NOT_APPROVED", "message": str(pe)},
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
 
 
 @app.post("/api/posts/{post_id}/sync-metrics")
@@ -577,92 +2493,126 @@ def sync_post_metrics_endpoint(post_id: int):
 
 
 @app.get("/api/published-metrics")
-def get_published_metrics_endpoint():
-    """Lấy danh sách các bài đăng đã xuất bản kèm chỉ số tương tác thật."""
+def get_published_metrics_endpoint(
+    campaign_id: Optional[int] = Query(None),
+    platform: Optional[str] = Query(None),
+    exclude_simulated: bool = Query(False),
+):
+    """Lấy danh sách các bài đăng đã xuất bản kèm mode ('live' vs 'simulated') và nguồn dữ liệu."""
+    from services.analytics_service import _infer_published_mode
     conn = get_connection()
-    is_pg = get_db_type(conn) == "postgres"
     cursor = conn.cursor()
     try:
         cursor.execute(
             """SELECT m.id, m.post_id, m.platform, m.external_post_id, m.post_url, m.status,
-                      m.likes, m.comments, m.shares, m.views, m.performance_tier, m.published_at, m.last_synced_at,
-                      p.title, p.channel, p.campaign_id
+                      m.likes, m.comments, m.shares, m.views, m.performance_tier,
+                      m.mode, m.data_source, m.published_at, m.last_synced_at,
+                      p.title, p.channel, p.campaign_id, p.scheduled_date
                FROM published_posts_metrics m
                LEFT JOIN campaign_posts p ON m.post_id = p.id
-               ORDER BY m.id DESC LIMIT 50"""
+               ORDER BY m.id DESC LIMIT 100"""
         )
         rows = cursor.fetchall()
         results = []
         for r in rows:
             if isinstance(r, dict):
-                results.append(r)
+                item = dict(r)
+                item["published_at"] = str(item.get("published_at") or "")
+                item["last_synced_at"] = str(item.get("last_synced_at") or "")
+                item["scheduled_date"] = str(item.get("scheduled_date") or "")
             else:
-                results.append({
+                item = {
                     "id": r[0], "post_id": r[1], "platform": r[2], "external_post_id": r[3],
                     "post_url": r[4], "status": r[5], "likes": r[6], "comments": r[7],
                     "shares": r[8], "views": r[9], "performance_tier": r[10],
-                    "published_at": str(r[11]), "last_synced_at": str(r[12]),
-                    "title": r[13], "channel": r[14], "campaign_id": r[15]
-                })
+                    "mode": r[11], "data_source": r[12],
+                    "published_at": str(r[13]), "last_synced_at": str(r[14]),
+                    "title": r[15], "channel": r[16], "campaign_id": r[17], "scheduled_date": str(r[18] or ""),
+                }
+            mode = _infer_published_mode(item)
+            item["mode"] = mode
+            item["is_simulated"] = (mode == "simulated")
+            if campaign_id is not None and item.get("campaign_id") != campaign_id:
+                continue
+            if platform and platform.lower() != "all" and platform.lower() not in (item.get("platform") or "").lower():
+                continue
+            if exclude_simulated and item["is_simulated"]:
+                continue
+            results.append(item)
         return results
     finally:
         conn.close()
 
 
 @app.get("/api/brand-memory")
-def get_brand_memory_endpoint(brand_id: str = "default", top_k: int = 20):
-    """Lấy danh sách các bài học Brand Memory đã lưu để kiểm tra."""
+def get_brand_memory_endpoint(
+    brand_id: str = "default",
+    top_k: int = 20,
+    q: Optional[str] = Query(None),
+    memory_type: Optional[str] = Query(None),
+    channel: Optional[str] = Query(None),
+):
+    """Lấy & tìm kiếm danh sách các bài học Brand Memory AI đã lưu (tương thích ngược v3.0)."""
     conn = get_connection()
-    is_pg = get_db_type(conn) == "postgres"
-    cursor = conn.cursor()
     try:
-        param_ph = "%s" if is_pg else "?"
-        cursor.execute(
-            f"""SELECT id, brand_id, memory_type, channel, original_text, improved_text,
-                      feedback_note, performance_score, created_at
-               FROM brand_memory_embeddings
-               WHERE (brand_id = {param_ph} OR brand_id = 'default')
-               ORDER BY id DESC LIMIT {top_k}""",
-            (brand_id,)
+        return crud.search_brand_memory_records(
+            conn,
+            brand_id=brand_id,
+            q=q,
+            memory_type=memory_type,
+            channel=channel,
+            limit=top_k,
         )
-        rows = cursor.fetchall()
-        results = []
-        for r in rows:
-            if isinstance(r, dict):
-                results.append(r)
-            else:
-                results.append({
-                    "id": r[0], "brand_id": r[1], "memory_type": r[2], "channel": r[3],
-                    "original_text": r[4], "improved_text": r[5], "feedback_note": r[6],
-                    "performance_score": r[7], "created_at": str(r[8])
-                })
-        return results
+    finally:
+        conn.close()
+
+
+@app.delete("/api/brand-memory/{memory_id}")
+def delete_brand_memory_endpoint(
+    memory_id: int,
+    request: Request,
+    user_role: Optional[str] = Query(None),
+):
+    """Phase 3C: Xóa một mẫu đã học trong Brand Memory (kiểm tra phân quyền JWT / vai trò)."""
+    allowed_roles = {"admin", "system admin", "marketing lead", "reviewer", "legal reviewer"}
+    _require_roles(request, allowed_roles, fallback_role=user_role, require_explicit_in_testing=True)
+    conn = get_connection()
+    try:
+        ok = crud.delete_brand_memory_record(conn, memory_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy Brand Memory #{memory_id}.")
+        return {"success": True, "deleted_id": memory_id, "message": f"Đã xóa mẫu Brand Memory #{memory_id}."}
     finally:
         conn.close()
 
 
 @app.post("/api/posts/{post_id}/publish")
-def publish_post_endpoint(post_id: int):
-    """Đánh dấu bài viết đã xuất bản lên mạng xã hội kèm URL."""
-    conn = get_connection()
+def publish_post_endpoint(post_id: int, force: bool = Query(False)):
+    """Xuất bản bài viết qua bộ điều phối thật (không gán cứng URL PureGlowVN)."""
     try:
-        url = f"https://facebook.com/PureGlowVN/posts/fb_{int(time.time())}"
-        crud.mark_post_as_published(conn, post_id, url)
+        res = publish_post_now(post_id, force=force)
         return {
-            "success": True,
+            "success": res.get("success", True),
             "post_id": post_id,
-            "published_at": datetime.now().strftime("%H:%M:%S"),
-            "post_url": url
+            "status": res.get("status", "Published"),
+            "mode": res.get("mode", "simulated"),
+            "published_at": res.get("published_at", datetime.now().strftime("%H:%M:%S")),
+            "post_url": res.get("post_url", ""),
         }
-    finally:
-        conn.close()
+    except PermissionError as pe:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "POST_NOT_APPROVED", "message": str(pe)},
+        )
+    except ValueError as ve:
+        raise HTTPException(status_code=404, detail=str(ve))
 
 
 # --- USERS & RBAC ---
 
 @app.get("/api/users")
 def list_users():
-    """Lấy danh sách người dùng từ DB."""
+    """Lấy danh sách người dùng từ DB với last_login thực tế."""
     conn = get_connection()
     try:
         users = crud.get_all_users(conn)
@@ -670,6 +2620,8 @@ def list_users():
         for u in users:
             name = u.get("full_name") or u.get("username")
             initials = "".join([part[0] for part in name.split()]).upper()[:2] or "US"
+            raw_last_login = u.get("last_login")
+            last_login_str = str(raw_last_login)[:19] if raw_last_login else "Chưa đăng nhập"
             formatted.append({
                 "id": u.get("id"),
                 "username": u.get("username"),
@@ -678,8 +2630,8 @@ def list_users():
                 "email": u.get("email") or f"{u.get('username')}@aura.ai",
                 "role": u.get("role") or "Content Creator",
                 "status": "Active" if u.get("is_active") else "Inactive",
-                "two_fa": True,
-                "last_login": "14:28 Hôm nay"
+                "two_fa": False,
+                "last_login": last_login_str,
             })
         return formatted
     finally:
@@ -687,17 +2639,23 @@ def list_users():
 
 
 @app.post("/api/users")
-def create_user_endpoint(req: UserCreateRequest):
-    """Thêm tài khoản người dùng vào DB."""
+def create_user_endpoint(req: UserCreateRequest, request: Request):
+    """Thêm tài khoản người dùng vào DB (yêu cầu quyền Admin và mật khẩu >= 6 ký tự)."""
+    _require_roles(request, {"admin", "system admin"})
+    pwd = (req.password or "").strip()
+    if len(pwd) < 6:
+        raise HTTPException(status_code=400, detail="Mật khẩu phải có tối thiểu 6 ký tự.")
+    allowed_user_roles = {"Admin", "Marketing Lead", "Content Creator"}
+    target_role = req.role if req.role in allowed_user_roles else "Content Creator"
     conn = get_connection()
     try:
         uid = crud.create_user(
             conn,
             username=req.username,
-            password=req.password or "password123",
+            password=pwd,
             full_name=req.name,
             email=req.email or "",
-            role=req.role or "Content Creator"
+            role=target_role,
         )
         return {"id": uid, "message": "Đã tạo tài khoản thành công trong DB."}
     finally:
@@ -705,8 +2663,9 @@ def create_user_endpoint(req: UserCreateRequest):
 
 
 @app.delete("/api/users/{user_id}")
-def delete_user_endpoint(user_id: int):
-    """Xóa tài khoản người dùng khỏi DB."""
+def delete_user_endpoint(user_id: int, request: Request):
+    """Xóa tài khoản người dùng khỏi DB (chỉ dành cho Admin)."""
+    _require_roles(request, {"admin", "system admin"})
     conn = get_connection()
     try:
         ok = crud.delete_user(conn, user_id)
@@ -717,17 +2676,34 @@ def delete_user_endpoint(user_id: int):
 
 @app.post("/api/auth/login")
 @app.post("/api/login")
-def login_endpoint(req: LoginRequest):
-    """Xác thực đăng nhập tài khoản thực từ cơ sở dữ liệu PostgreSQL."""
+def login_endpoint(req: LoginRequest, response: Response):
+    """Xác thực đăng nhập thật, cấp JWT ký HS256 và gắn cookie HttpOnly cho truy cập media."""
     conn = get_connection()
     try:
         user = crud.authenticate_user(conn, req.username, req.password)
         if not user:
             raise HTTPException(status_code=401, detail="Tên đăng nhập hoặc mật khẩu không chính xác, hoặc tài khoản đã bị vô hiệu hóa.")
-        
+
         full_name = user.get("full_name") or user.get("username")
         words = full_name.split()
         initials = "".join([w[0] for w in words[:2]]).upper() if words else "US"
+        role = user.get("role") or "Marketing Lead"
+        remember = bool(req.remember_me)
+        jwt_token = create_access_token(
+            user_id=int(user["id"]),
+            username=str(user["username"]),
+            role=role,
+            remember_me=remember,
+        )
+        max_age = REMEMBER_TOKEN_TTL_SEC if remember else DEFAULT_TOKEN_TTL_SEC
+        response.set_cookie(
+            key=AUTH_COOKIE_NAME,
+            value=jwt_token,
+            httponly=True,
+            samesite="lax",
+            max_age=max_age,
+            path="/",
+        )
 
         return {
             "success": True,
@@ -737,43 +2713,77 @@ def login_endpoint(req: LoginRequest):
                 "name": full_name,
                 "initials": initials,
                 "email": user.get("email") or f"{user.get('username')}@marketing.ai",
-                "role": user.get("role") or "Marketing Lead",
+                "role": role,
                 "status": "Active" if user.get("is_active") else "Disabled",
-                "two_fa": True
+                "two_fa": False,
+                "last_login": str(user.get("last_login") or "")[:19],
             },
-            "token": f"aura_jwt_token_{user.get('id')}_{int(time.time())}"
+            "token": jwt_token,
+            "token_type": "Bearer",
         }
     finally:
         conn.close()
+
+
+@app.post("/api/auth/logout")
+def logout_endpoint(response: Response):
+    """Đăng xuất phiên hiện tại và xóa cookie xác thực."""
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return {"success": True, "message": "Đã đăng xuất thành công."}
+
+
+@app.get("/api/auth/me")
+def get_current_user_endpoint(request: Request):
+    """Xác minh JWT hiện tại và trả về thông tin người dùng đã xác thực."""
+    actor = _get_current_actor(request)
+    if not actor["authenticated"]:
+        raise HTTPException(status_code=401, detail={"code": "AUTH_REQUIRED", "message": "Chưa đăng nhập hoặc thiếu JWT hợp lệ."})
+    return {"authenticated": True, "user": actor}
 
 
 # --- SYSTEM STATS ---
 
 @app.get("/api/stats")
 def get_system_stats():
-    """Lấy số liệu tổng hợp hệ thống."""
+    """Lấy số liệu tổng hợp hệ thống trực tiếp từ DB (không hardcode)."""
+    start_t = time.time()
     conn = get_connection()
     try:
         db_type = get_db_type(conn)
         camps = crud.get_all_campaigns(conn)
         posts = crud.get_all_posts(conn)
         users = crud.get_all_users(conn)
-        
+
+        cur = conn.cursor()
+        total_tokens = 0
+        total_cost = 0.0
+        try:
+            cur.execute("SELECT COALESCE(SUM(COALESCE(input_tokens,0) + COALESCE(output_tokens,0)), 0), COALESCE(SUM(COALESCE(cost_usd,0)), 0) FROM ai_jobs")
+            row = cur.fetchone()
+            if row:
+                if isinstance(row, dict):
+                    vals = list(row.values())
+                    total_tokens = int(vals[0] or 0)
+                    total_cost = float(vals[1] or 0.0)
+                else:
+                    total_tokens = int(row[0] or 0)
+                    total_cost = float(row[1] or 0.0)
+        except Exception:
+            pass
+        finally:
+            cur.close()
+
+        latency_ms = round((time.time() - start_t) * 1000, 1)
         return {
-            "system_health": "99.98%",
-            "microservices_up": 14,
+            "system_health": "Healthy",
             "outages": 0,
-            "total_tokens_used": "4.82M",
-            "token_cost": "$142.80",
-            "budget_cap": "$500.00",
-            "token_quota_pct": 28.5,
+            "total_tokens_used": total_tokens,
+            "token_cost": f"${total_cost:.4f}",
             "active_users": len(users),
-            "max_seats": 24,
-            "two_fa_pct": 100,
             "database_engine": "PostgreSQL 16" if db_type == "postgres" else "SQLite 3 Fallback",
-            "db_latency_ms": 22,
+            "db_latency_ms": latency_ms,
             "campaigns_count": len(camps),
-            "posts_count": len(posts)
+            "posts_count": len(posts),
         }
     finally:
         conn.close()
@@ -806,13 +2816,22 @@ class PerformanceMetricRequest(BaseModel):
     traffic_type: Optional[str] = "organic"
     post_id: Optional[int] = None
     views: Optional[int] = 0
+    impressions: Optional[int] = 0
     reach: Optional[int] = 0
     engagements: Optional[int] = 0
     clicks: Optional[int] = 0
+    leads: Optional[int] = 0
     orders: Optional[int] = 0
+    conversions: Optional[int] = None
     gmv: Optional[float] = 0
+    revenue: Optional[float] = None
     spend: Optional[float] = 0
     ad_spend: Optional[float] = None
+    content_type: Optional[str] = None
+    brand_name: Optional[str] = None
+    product_name: Optional[str] = None
+    data_source: Optional[str] = "manual_input"
+    mode: Optional[str] = "manual"
 
 class PartnerCreateRequest(BaseModel):
     partner_type: str
@@ -845,10 +2864,6 @@ class PostFeedbackRequest(BaseModel):
     feedback_note: Optional[str] = ""
     edited_content: Optional[str] = None
     is_approved: Optional[bool] = True
-
-class GenerateVideoRequest(BaseModel):
-    script_scenes: Optional[List[Dict[str, Any]]] = None
-    base_text: Optional[str] = None
 
 class ApiKeysConfigRequest(BaseModel):
     gemini_api_key: Optional[str] = None
@@ -1138,18 +3153,147 @@ def get_campaign_performance(campaign_id: int):
 
 @app.post("/api/campaigns/{campaign_id}/performance")
 def submit_performance(campaign_id: int, req: PerformanceMetricRequest):
-    """Nhập số liệu hiệu suất thực cho chiến dịch."""
+    """Nhập số liệu hiệu suất thực cho chiến dịch (ghi rõ nguồn dữ liệu & mode)."""
     conn = get_connection()
     try:
         final_spend = req.spend if (req.spend and req.spend > 0) else (req.ad_spend or 0.0)
+        final_conv = req.conversions if req.conversions is not None else (req.orders or 0)
+        final_rev = req.revenue if req.revenue is not None else (req.gmv or 0.0)
         ok = crud.upsert_performance_metrics(
-            conn, campaign_id=campaign_id,
-            channel=req.channel, metric_date=req.metric_date,
-            traffic_type=req.traffic_type, post_id=req.post_id,
-            views=req.views, reach=req.reach, engagements=req.engagements,
-            clicks=req.clicks, orders=req.orders, gmv=req.gmv, spend=final_spend
+            conn,
+            campaign_id=campaign_id,
+            channel=req.channel,
+            metric_date=req.metric_date,
+            traffic_type=req.traffic_type or "organic",
+            post_id=req.post_id,
+            views=req.views or 0,
+            impressions=req.impressions or 0,
+            reach=req.reach or 0,
+            engagements=req.engagements or 0,
+            clicks=req.clicks or 0,
+            leads=req.leads or 0,
+            orders=final_conv,
+            conversions=final_conv,
+            gmv=final_rev,
+            revenue=final_rev,
+            spend=final_spend,
+            content_type=req.content_type,
+            brand_name=req.brand_name,
+            product_name=req.product_name,
+            data_source=req.data_source or "manual_input",
+            mode=req.mode or "manual",
         )
-        return {"success": ok, "message": "Đã lưu số liệu hiệu suất."}
+        return {
+            "success": ok,
+            "message": "Đã lưu số liệu hiệu suất thật.",
+            "data_source": req.data_source or "manual_input",
+            "mode": req.mode or "manual",
+        }
+    finally:
+        conn.close()
+
+
+# ============================================================
+# === PHASE 4: REAL ANALYTICS DASHBOARD, CSV IMPORT & AI INSIGHTS ===
+# ============================================================
+
+@app.get("/api/analytics/dashboard")
+def get_analytics_dashboard_endpoint(
+    date_from: Optional[str] = Query(None),
+    date_to: Optional[str] = Query(None),
+    campaign_id: Optional[str] = Query(None),
+    brand: Optional[str] = Query(None),
+    product: Optional[str] = Query(None),
+    platform: Optional[str] = Query(None),
+    content_type: Optional[str] = Query(None),
+    post_status: Optional[str] = Query(None),
+):
+    """
+    Phase 4: Tổng hợp 100% số liệu thật từ CSDL với 7 bộ lọc, loại trừ dữ liệu simulated khỏi KPI thật,
+    trả 'Chưa có dữ liệu' khi thiếu đầu vào hoặc mẫu số = 0.
+    """
+    from services.analytics_service import compute_analytics_dashboard
+    conn = get_connection()
+    try:
+        filters = {
+            "date_from": date_from,
+            "date_to": date_to,
+            "campaign_id": campaign_id,
+            "brand": brand,
+            "product": product,
+            "platform": platform,
+            "content_type": content_type,
+            "post_status": post_status,
+        }
+        return compute_analytics_dashboard(conn, filters=filters)
+    finally:
+        conn.close()
+
+
+@app.post("/api/analytics/ai-insights")
+def get_analytics_ai_insights_endpoint(filters: Optional[Dict[str, Any]] = Body(default=None)):
+    """
+    Phase 4 Item 6: AI Performance Insights có nêu rõ số liệu căn cứ & cỡ mẫu;
+    nếu không đủ dữ liệu thì trả rõ 'Chưa đủ dữ liệu để kết luận'.
+    """
+    from services.analytics_service import compute_analytics_dashboard, generate_ai_performance_insights
+    conn = get_connection()
+    try:
+        dashboard = compute_analytics_dashboard(conn, filters=filters or {})
+        llm_client = LLMClient() if os.getenv("TESTING") != "1" else None
+        return generate_ai_performance_insights(dashboard, llm_client=llm_client)
+    finally:
+        conn.close()
+
+
+@app.get("/api/analytics/csv-template")
+def download_analytics_csv_template():
+    """Tải file mẫu CSV nhập chi phí, doanh thu & chỉ số hiệu suất có cấu trúc."""
+    from fastapi.responses import Response
+    from services.analytics_service import CSV_TEMPLATE_CONTENT
+    return Response(
+        content=CSV_TEMPLATE_CONTENT.encode("utf-8-sig"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="auraai_performance_template.csv"'},
+    )
+
+
+@app.post("/api/analytics/import-csv")
+async def import_analytics_csv_endpoint(
+    file: UploadFile = File(...),
+    campaign_id: Optional[int] = Form(None),
+    source_label: str = Form("csv_import"),
+):
+    """Nhập file CSV chi phí / doanh thu / hiệu suất có cấu trúc vào bảng `performance_metrics`."""
+    from services.analytics_service import parse_metrics_csv
+    fname = os.path.basename(file.filename or "metrics.csv")
+    if not fname.lower().endswith(".csv"):
+        raise HTTPException(status_code=400, detail="Chỉ chấp nhận tệp định dạng .csv có cấu trúc.")
+    raw = await file.read()
+    if len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Kích thước file CSV vượt quá 10MB.")
+
+    valid_rows, errors = parse_metrics_csv(raw, default_campaign_id=campaign_id, source_label=source_label or "csv_import")
+    if not valid_rows:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "CSV_INVALID",
+                "message": (errors[0]["message"] if errors else "Không có dòng hợp lệ nào trong file CSV."),
+                "errors": errors,
+            },
+        )
+
+    conn = get_connection()
+    try:
+        inserted = crud.bulk_insert_performance_metrics(conn, valid_rows)
+        return {
+            "success": True,
+            "inserted_rows": inserted,
+            "skipped_errors": errors,
+            "data_source": source_label or "csv_import",
+            "message": f"Đã nạp thành công {inserted} dòng số liệu từ CSV (nguồn: {source_label or 'csv_import'}).",
+        }
     finally:
         conn.close()
 
@@ -1202,6 +3346,8 @@ def create_ai_job_endpoint(req: AiJobRequest):
         job_id = crud.create_ai_job(conn, agent=req.agent, campaign_id=camp_id, input_data=req.dict())
         
         output_data = ""
+        llm_used = False
+        llm_client = None
         req_data = req.data
         if req.agent == "market_intel":
             req_type = req.type or "swot"
@@ -1282,7 +3428,19 @@ def create_ai_job_endpoint(req: AiJobRequest):
         else:
             output_data = "Tác vụ AI hoàn thành thành công."
 
-        crud.update_ai_job(conn, job_id=job_id, status="succeeded", output={"result": output_data}, tokens_in=450, tokens_out=620, cost=0.012)
+        # Ghi nhận đúng số token/chi phí thực tế từ LLM (0 nếu không gọi LLM thật)
+        real_in_tok = int((llm_client.last_usage.get("input_tokens") if llm_used else 0) or 0)
+        real_out_tok = int((llm_client.last_usage.get("output_tokens") if llm_used else 0) or 0)
+        real_cost = float((llm_client.last_usage.get("cost_usd") if llm_used else 0.0) or 0.0)
+        crud.update_ai_job(
+            conn,
+            job_id=job_id,
+            status="succeeded",
+            output={"result": output_data},
+            tokens_in=real_in_tok,
+            tokens_out=real_out_tok,
+            cost=real_cost,
+        )
         
         return {
             "id": job_id,
@@ -1412,7 +3570,14 @@ def run_campaign_pipeline_endpoint(
         # Chạy đồng bộ (đảm bảo tương thích ngược 100% với test suite hiện có)
         llm_client = LLMClient()
         orchestrator = AgentOrchestrator(llm_client, conn)
-        result = orchestrator.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts)
+        try:
+            result = orchestrator.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts)
+        except LLMUnavailableError as llm_err:
+            crud.update_ai_job(conn, job_id, "failed", error=str(llm_err))
+            raise HTTPException(
+                status_code=503,
+                detail={"code": "LLM_UNAVAILABLE", "message": str(llm_err)},
+            )
 
         created_posts = crud.get_posts_by_campaign(conn, campaign_id)
         overall_score = result.get("overall_score", 95)
@@ -1512,27 +3677,541 @@ def save_campaign_market_analysis(campaign_id: int, req: MarketAnalysisSaveReque
         conn.close()
 
 
+# ============================================================
+# === PHASE 3A: STRUCTURED MARKET ANALYSIS (16 MỤC CÓ NGUỒN) ===
+# ============================================================
+
+class MarketReportDraftRequest(BaseModel):
+    report_id: Optional[int] = None
+    campaign_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    title: Optional[str] = None
+    input_payload: Dict[str, Any]
+
+
+class MarketReportAnalyzeRequest(BaseModel):
+    report_id: Optional[int] = None
+    campaign_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    title: Optional[str] = None
+    input_payload: Dict[str, Any]
+    enable_web_search: bool = True
+    max_web_sources: int = 8
+    search_queries: Optional[List[str]] = None
+
+
+class CampaignStrategyDraftRequest(BaseModel):
+    market_report_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    builder_payload: Dict[str, Any]
+
+
+class CampaignStrategyPlanRequest(BaseModel):
+    market_report_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    brand_rule_id: Optional[int] = 1
+    builder_payload: Dict[str, Any]
+
+
+class CampaignStrategyConfirmRequest(BaseModel):
+    market_report_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    confirmed_by: Optional[str] = "Marketing Lead"
+    builder_payload: Optional[Dict[str, Any]] = None
+    confirmed_plan: Dict[str, Any]
+
+
+class CampaignBuilderCreateRequest(BaseModel):
+    market_report_id: Optional[int] = None
+    owner_id: Optional[str] = None
+    is_draft: bool = True
+    builder_payload: Dict[str, Any]
+
+
+class SuggestContentMixRequest(BaseModel):
+    objectives: List[str] = []
+
+
+RESEARCH_DOCS_DIR = os.path.join(MEDIA_ROOT, "research_docs")
+os.makedirs(RESEARCH_DOCS_DIR, exist_ok=True)
+
+
+@app.get("/api/market-reports/providers")
+def get_market_research_providers_endpoint():
+    """Trạng thái các nguồn tra cứu web tự động (Gemini Search Grounding, Google News RSS, Wikipedia, Tavily)."""
+    from services.research_collector import get_search_providers_status
+    return get_search_providers_status()
+
+
+@app.get("/api/market-reports")
+def list_market_reports_endpoint(
+    campaign_id: Optional[int] = Query(None),
+    status: Optional[str] = Query(None),
+    limit: int = Query(30),
+):
+    """Lấy danh sách báo cáo & bản nháp phân tích thị trường 360° (Phase 3A)."""
+    conn = get_connection()
+    try:
+        return crud.list_market_reports(conn, campaign_id=campaign_id, status=status, limit=limit)
+    finally:
+        conn.close()
+
+
+@app.get("/api/market-reports/{report_id}")
+def get_market_report_endpoint(report_id: int):
+    """Xem chi tiết một báo cáo hoặc bản nháp Market Analysis."""
+    conn = get_connection()
+    try:
+        rep = crud.get_market_report(conn, report_id)
+        if not rep:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy báo cáo thị trường #{report_id}.")
+        return rep
+    finally:
+        conn.close()
+
+
+@app.delete("/api/market-reports/{report_id}")
+def delete_market_report_endpoint(report_id: int):
+    """Xóa một báo cáo hoặc bản nháp Market Analysis."""
+    conn = get_connection()
+    try:
+        ok = crud.delete_market_report(conn, report_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy báo cáo thị trường #{report_id}.")
+        return {"success": True, "deleted_id": report_id}
+    finally:
+        conn.close()
+
+
+@app.post("/api/market-reports/upload-doc")
+async def upload_market_research_doc_endpoint(file: UploadFile = File(...)):
+    """Upload và bóc tách nội dung tài liệu (PDF, Excel, CSV, DOCX, TXT, Ảnh) cho Phase 3A."""
+    from services.research_collector import extract_uploaded_document
+
+    orig_name = os.path.basename(file.filename or "document.txt")
+    ext = os.path.splitext(orig_name)[1].lower()
+    allowed_exts = {".pdf", ".xlsx", ".xlsm", ".csv", ".docx", ".txt", ".md", ".json", ".png", ".jpg", ".jpeg", ".webp"}
+    if ext not in allowed_exts:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Định dạng '{ext}' không được hỗ trợ. Cho phép: {', '.join(sorted(allowed_exts))}.",
+        )
+    content = await file.read()
+    if len(content) > 15 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Dung lượng tài liệu vượt quá giới hạn 15MB.")
+
+    safe_stem = re.sub(r"[^a-zA-Z0-9_-]", "_", os.path.splitext(orig_name)[0])[:48] or "doc"
+    saved_name = f"mr_{int(time.time() * 1000) % 10000000}_{safe_stem}{ext}"
+    dest_path = os.path.join(RESEARCH_DOCS_DIR, saved_name)
+    with open(dest_path, "wb") as f:
+        f.write(content)
+
+    parsed = extract_uploaded_document(dest_path, original_name=orig_name)
+    if not parsed.get("ok"):
+        raise HTTPException(status_code=400, detail=parsed.get("error", "Không thể đọc nội dung tài liệu."))
+
+    parsed["file_url"] = f"/media/research_docs/{saved_name}"
+    parsed["filename"] = orig_name
+    parsed["file_size_bytes"] = len(content)
+    return {"success": True, "document": parsed}
+
+
+@app.post("/api/market-reports/draft")
+def save_market_report_draft_endpoint(req: MarketReportDraftRequest):
+    """Lưu nháp form Market Analysis 6 bước vào DB (thoát ra quay lại không mất dữ liệu)."""
+    conn = get_connection()
+    try:
+        inp = req.input_payload or {}
+        biz = inp.get("business") or {}
+        prod = inp.get("product") or {}
+        title = (req.title or f"Nháp phân tích: {prod.get('name') or biz.get('name') or 'Thị trường mới'}").strip()[:250]
+        rid = crud.create_or_update_market_report(
+            conn,
+            title=title,
+            input_payload=inp,
+            status="draft",
+            campaign_id=req.campaign_id,
+            owner_id=req.owner_id,
+            business_name=biz.get("name"),
+            industry=biz.get("industry"),
+            product_name=prod.get("name"),
+            report_id=req.report_id,
+        )
+        saved = crud.get_market_report(conn, rid)
+        return {"success": True, "report_id": rid, "report_record": saved}
+    finally:
+        conn.close()
+
+
+@app.post("/api/market-reports/analyze")
+def analyze_market_report_v31_endpoint(req: MarketReportAnalyzeRequest):
+    """
+    Phase 3A: Thu thập dữ liệu có nguồn (tài liệu upload + URL tôn trọng robots.txt + tra cứu web tự động)
+    và sinh Báo cáo 16 mục chuẩn có nhãn nguồn (`sourced_data`/`user_input`/`ai_insight`/`hypothesis`) & mức tin cậy.
+    """
+    from services.research_collector import collect_market_sources
+    from agents.market_intelligence import run_structured_market_analysis
+
+    conn = get_connection()
+    try:
+        inp = req.input_payload or {}
+        biz = inp.get("business") or {}
+        prod = inp.get("product") or {}
+        title = (req.title or f"Báo cáo 360°: {prod.get('name') or biz.get('name') or 'Thị trường'}").strip()[:250]
+
+        collected = collect_market_sources(
+            input_payload=inp,
+            enable_web_search=req.enable_web_search,
+            max_web_sources=max(1, min(int(req.max_web_sources or 8), 15)),
+            search_queries_override=req.search_queries,
+        )
+        llm_client = LLMClient() if os.getenv("TESTING") != "1" else None
+        report = run_structured_market_analysis(inp, collected, llm_client=llm_client)
+
+        rid = crud.create_or_update_market_report(
+            conn,
+            title=title,
+            input_payload=inp,
+            report=report,
+            sources=collected.get("sources") or [],
+            missing_data=report.get("missing_information") or [],
+            status="completed",
+            campaign_id=req.campaign_id,
+            owner_id=req.owner_id,
+            business_name=biz.get("name"),
+            industry=biz.get("industry"),
+            product_name=prod.get("name"),
+            web_search_used=bool(collected.get("web_search_used")),
+            report_id=req.report_id,
+        )
+        rec = crud.get_market_report(conn, rid)
+        return {
+            "success": True,
+            "report_id": rid,
+            "web_search_used": bool(collected.get("web_search_used")),
+            "sources_count": len(collected.get("sources") or []),
+            "provider_trace": collected.get("provider_trace") or [],
+            "report_record": rec,
+        }
+    finally:
+        conn.close()
+
+
+# ============================================================
+# === PHASE 3B: CAMPAIGN BUILDER (9 BƯỚC) & AI CAMPAIGN PLAN ===
+# ============================================================
+
+@app.get("/api/campaigns/builder/metadata")
+def get_campaign_builder_metadata_endpoint():
+    """Metadata chuẩn cho form Campaign Builder 9 bước."""
+    from agents.campaign_planner import OBJECTIVE_OPTIONS, CONTENT_MIX_KEYS, CHANNEL_OPTIONS, suggest_content_mix_by_objectives
+    return {
+        "objectives": OBJECTIVE_OPTIONS,
+        "channels": CHANNEL_OPTIONS,
+        "content_mix_keys": [{"key": k, "label": lbl} for k, lbl in CONTENT_MIX_KEYS],
+        "default_content_mix": suggest_content_mix_by_objectives(["Awareness"]),
+    }
+
+
+@app.post("/api/campaigns/builder/suggest-mix")
+def suggest_campaign_content_mix_endpoint(req: SuggestContentMixRequest):
+    """Đề xuất tỷ lệ Content Strategy (tổng = 100%) dựa theo mục tiêu đã chọn."""
+    from agents.campaign_planner import suggest_content_mix_by_objectives
+    mix = suggest_content_mix_by_objectives(req.objectives)
+    return {"success": True, "mix_pct": mix, "total_pct": sum(mix.values())}
+
+
+@app.post("/api/campaigns/builder/create")
+def create_campaign_from_builder_endpoint(req: CampaignBuilderCreateRequest):
+    """Tạo chiến dịch mới từ Campaign Builder 9 bước kèm kiểm tra tổng ngân sách % = 100% và lưu vào campaign_strategies."""
+    from agents.campaign_planner import validate_campaign_builder_payload
+
+    ok, errors, warnings = validate_campaign_builder_payload(req.builder_payload, is_draft=req.is_draft)
+    if not ok:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "CAMPAIGN_VALIDATION_FAILED",
+                "message": errors[0]["message"],
+                "errors": errors,
+                "warnings": warnings,
+            },
+        )
+
+    conn = get_connection()
+    try:
+        bp = req.builder_payload or {}
+        basic = bp.get("basic") or {}
+        budget = bp.get("budget") or {}
+        channels = bp.get("channels") or []
+        aud = bp.get("audience") or {}
+        personas = aud.get("selected_personas") or []
+
+        name = (basic.get("name") or "Chiến dịch mới (Nháp)").strip()
+        product_name = (basic.get("product_name") or name).strip()
+        ch_str = ", ".join(c.get("channel") for c in channels if isinstance(c, dict) and c.get("channel")) or "Facebook, TikTok"
+        total_amt = budget.get("total_amount")
+        curr = budget.get("currency") or "VND"
+        budget_str = f"{float(total_amt):,.0f} {curr}" if total_amt not in (None, "") else "Chưa nhập ngân sách"
+        aud_str = (
+            ", ".join(p.get("name", "") for p in personas if isinstance(p, dict) and p.get("name"))
+            or aud.get("summary")
+            or "Khách hàng mục tiêu"
+        )
+        start_d = (basic.get("start_date") or datetime.now().strftime("%Y-%m-%d"))[:10]
+        end_d = (basic.get("end_date") or (datetime.now() + timedelta(days=30)).strftime("%Y-%m-%d"))[:10]
+        status_val = basic.get("status") if basic.get("status") in ("Draft", "In-Progress", "Approved", "Completed") else "Draft"
+
+        camp_id = crud.create_campaign(
+            conn,
+            name=name,
+            product_name=product_name,
+            target_audience=aud_str,
+            budget=budget_str,
+            channels=ch_str,
+            start_date=start_d,
+            end_date=end_d,
+        )
+        if status_val and status_val != "Draft":
+            crud.update_campaign_status(conn, camp_id, status_val)
+        strat_id = crud.save_campaign_strategy(
+            conn,
+            campaign_id=camp_id,
+            builder_payload=bp,
+            market_report_id=req.market_report_id,
+            owner_id=req.owner_id,
+            status="draft",
+        )
+        return {
+            "success": True,
+            "campaign_id": camp_id,
+            "strategy_id": strat_id,
+            "warnings": warnings,
+            "strategy": crud.get_campaign_strategy_by_campaign(conn, camp_id),
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/campaigns/{campaign_id}/strategy")
+def get_campaign_strategy_endpoint(campaign_id: int):
+    """Lấy bản nháp / kế hoạch AI / kế hoạch đã xác nhận của chiến dịch. Chiến dịch cũ không có strategy trả exists=false."""
+    conn = get_connection()
+    try:
+        camp = crud.get_campaign_by_id(conn, campaign_id)
+        if not camp:
+            raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch.")
+        strat = crud.get_campaign_strategy_by_campaign(conn, campaign_id)
+        return {
+            "exists": strat is not None,
+            "campaign": camp,
+            "strategy": strat,
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/campaigns/{campaign_id}/strategy/draft")
+def save_campaign_strategy_draft_endpoint(campaign_id: int, req: CampaignStrategyDraftRequest):
+    """Lưu nháp form Campaign Builder 9 bước cho chiến dịch (chặn ngay nếu tổng % ngân sách/content sai 100%)."""
+    from agents.campaign_planner import validate_campaign_builder_payload
+
+    ok, errors, warnings = validate_campaign_builder_payload(req.builder_payload, is_draft=True)
+    if not ok:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "CAMPAIGN_VALIDATION_FAILED",
+                "message": errors[0]["message"],
+                "errors": errors,
+                "warnings": warnings,
+            },
+        )
+    conn = get_connection()
+    try:
+        camp = crud.get_campaign_by_id(conn, campaign_id)
+        if not camp:
+            raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch.")
+        sid = crud.save_campaign_strategy(
+            conn,
+            campaign_id=campaign_id,
+            builder_payload=req.builder_payload,
+            market_report_id=req.market_report_id,
+            owner_id=req.owner_id,
+            status="draft",
+        )
+        return {
+            "success": True,
+            "strategy_id": sid,
+            "warnings": warnings,
+            "strategy": crud.get_campaign_strategy_by_campaign(conn, campaign_id),
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/campaigns/{campaign_id}/strategy/plan")
+def generate_campaign_ai_plan_endpoint(campaign_id: int, req: CampaignStrategyPlanRequest):
+    """
+    Phase 3B: Kiểm tra hợp lệ đầy đủ Campaign Builder 9 bước + Quét Legal KB/Brand Auditor
+    + Sinh AI Campaign Plan (mọi đề xuất có lý do, mọi dự báo gắn nhãn 'ước tính').
+    """
+    from agents.campaign_planner import validate_campaign_builder_payload, generate_ai_campaign_plan
+
+    ok, errors, warnings = validate_campaign_builder_payload(req.builder_payload, is_draft=False)
+    if not ok:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "CAMPAIGN_VALIDATION_FAILED",
+                "message": errors[0]["message"],
+                "errors": errors,
+                "warnings": warnings,
+            },
+        )
+    conn = get_connection()
+    try:
+        camp = crud.get_campaign_by_id(conn, campaign_id)
+        if not camp:
+            raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch.")
+
+        market_rep_data = None
+        if req.market_report_id:
+            mr = crud.get_market_report(conn, req.market_report_id)
+            if mr:
+                market_rep_data = mr.get("report")
+
+        brand_rule = crud.get_brand_rule_by_id(conn, req.brand_rule_id or 1)
+        if not brand_rule:
+            all_rules = crud.get_all_brand_rules(conn)
+            brand_rule = all_rules[0] if all_rules else None
+
+        llm_client = LLMClient() if os.getenv("TESTING") != "1" else None
+        plan = generate_ai_campaign_plan(
+            builder_payload=req.builder_payload,
+            market_report=market_rep_data,
+            brand_rule=brand_rule,
+            llm_client=llm_client,
+        )
+        sid = crud.save_campaign_strategy(
+            conn,
+            campaign_id=campaign_id,
+            builder_payload=req.builder_payload,
+            market_report_id=req.market_report_id,
+            owner_id=req.owner_id,
+            status="ai_proposed",
+            ai_plan=plan,
+        )
+        return {
+            "success": True,
+            "strategy_id": sid,
+            "warnings": warnings,
+            "ai_plan": plan,
+            "strategy": crud.get_campaign_strategy_by_campaign(conn, campaign_id),
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/campaigns/{campaign_id}/strategy/confirm")
+def confirm_campaign_strategy_endpoint(campaign_id: int, req: CampaignStrategyConfirmRequest):
+    """Người dùng xác nhận kế hoạch sau khi chỉnh sửa — làm đầu vào trực tiếp cho Orchestrator."""
+    conn = get_connection()
+    try:
+        camp = crud.get_campaign_by_id(conn, campaign_id)
+        if not camp:
+            raise HTTPException(status_code=404, detail="Không tìm thấy chiến dịch.")
+        existing = crud.get_campaign_strategy_by_campaign(conn, campaign_id)
+        bp = req.builder_payload or (existing.get("builder_payload") if existing else {})
+        mr_id = req.market_report_id or (existing.get("market_report_id") if existing else None)
+        sid = crud.save_campaign_strategy(
+            conn,
+            campaign_id=campaign_id,
+            builder_payload=bp,
+            market_report_id=mr_id,
+            owner_id=req.owner_id,
+            status="confirmed",
+            confirmed_plan=req.confirmed_plan,
+            confirmed_by=req.confirmed_by or "Marketing Lead",
+        )
+        # Đồng bộ các dòng KOL/KOC người dùng nhập vào bảng campaign_partners (không tạo dữ liệu mẫu)
+        kol_rows = (bp or {}).get("kol_partners") or []
+        for k in kol_rows:
+            if isinstance(k, dict) and (k.get("name") or "").strip():
+                try:
+                    crud.create_partner(
+                        conn,
+                        partner_type=str(k.get("type") or "koc").lower(),
+                        name=str(k["name"]).strip(),
+                        platform=str(k.get("platform") or ""),
+                        follower_count=int(re.sub(r"[^0-9]", "", str(k.get("followers") or "0")) or 0),
+                        contact_email=str(k.get("contact_email") or ""),
+                        fee_per_post=float(re.sub(r"[^0-9.]", "", str(k.get("cost") or "0")) or 0),
+                    )
+                except Exception:
+                    pass
+        return {
+            "success": True,
+            "strategy_id": sid,
+            "status": "confirmed",
+            "message": "Đã xác nhận kế hoạch chiến dịch. Có thể khởi chạy AI Orchestrator tạo nội dung ngay.",
+            "strategy": crud.get_campaign_strategy_by_campaign(conn, campaign_id),
+        }
+    finally:
+        conn.close()
+
+
 # --- CONFIG & SYSTEM ADMIN ---
+
+def _require_admin_if_role_supplied(request: Request):
+    """Alias tương thích ngược gọi _require_roles nghiêm ngặt cho vai trò Admin."""
+    return _require_roles(request, {"admin", "system admin"})
+
+
+def _mask_secret(val: str) -> str:
+    val = (val or "").strip()
+    if not val:
+        return ""
+    if len(val) > 10:
+        return f"{val[:4]}...{val[-4:]}"
+    return "***"
+
 
 @app.get("/api/config/api-keys")
 def get_api_keys_config():
-    """Lấy trạng thái cấu hình khóa API (được che bảo mật)."""
-    key = os.getenv("GEMINI_API_KEY", "")
-    masked = (key[:6] + "..." + key[-4:]) if len(key) > 10 else ("***" if key else "")
+    """Lấy trạng thái cấu hình khóa API từ biến môi trường backend (luôn che bảo mật, không lộ raw key)."""
+    key = os.getenv("GEMINI_API_KEY", "").strip()
+    cf_acc = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    cf_tok = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    fb_id = os.getenv("FB_PAGE_ID", "").strip()
+    fb_tok = os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip()
+    yt_sec = os.getenv("YT_CLIENT_SECRETS_FILE", "credentials/youtube_client_secrets.json")
+    yt_tok = os.getenv("YT_TOKEN_FILE", "credentials/youtube_token.json")
     return {
-        "gemini_api_key_configured": bool(key),
-        "gemini_api_key_masked": masked,
-        "llm_model": os.getenv("LLM_MODEL", "gemini-2.5-flash")
+        "gemini_api_key_configured": bool(key and not key.startswith("your_")),
+        "gemini_api_key_masked": _mask_secret(key),
+        "llm_model": os.getenv("LLM_MODEL", "gemini-3.6-flash"),
+        "cloudflare_configured": bool(cf_acc and cf_tok),
+        "cloudflare_masked": _mask_secret(cf_tok),
+        "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
+        "fb_configured": bool(fb_id and fb_tok and not fb_tok.startswith("[") and not fb_tok.startswith("your_")),
+        "fb_page_id_masked": _mask_secret(fb_id),
+        "yt_configured": bool(os.path.exists(yt_tok) or os.path.exists(yt_sec)),
+        "max_daily_image_jobs": int(os.getenv("MAX_DAILY_IMAGE_JOBS", "100")),
+        "max_daily_video_jobs": int(os.getenv("MAX_DAILY_VIDEO_JOBS", "50")),
     }
 
 
 @app.post("/api/config/api-keys")
-def save_api_keys_config(req: ApiKeysConfigRequest):
-    """Lưu và áp dụng cấu hình khóa API an toàn."""
+def save_api_keys_config(req: ApiKeysConfigRequest, request: Request):
+    """Lưu và áp dụng cấu hình khóa API an toàn (chặn mock/placeholder ghi đè .env)."""
+    _require_admin_if_role_supplied(request)
     if req.gemini_api_key and req.gemini_api_key.strip():
         val = req.gemini_api_key.strip()
+        if any(tok in val for tok in ("_MOCK_", "long_lived_token", "your_gemini")):
+            raise HTTPException(status_code=400, detail="Không chấp nhận khóa API giả/mẫu.")
         os.environ["GEMINI_API_KEY"] = val
-        if os.getenv("TESTING") != "1":
+        if os.getenv("TESTING") != "1" and "_TEST_" not in val:
             env_path = os.path.join(os.path.dirname(__file__), ".env")
             if os.path.exists(env_path):
                 try:
@@ -1551,9 +4230,36 @@ def save_api_keys_config(req: ApiKeysConfigRequest):
 
 
 @app.post("/api/admin/clear-cache")
-def clear_system_cache():
-    """Làm sạch bộ nhớ đệm kết nối và tài nguyên tạm thời."""
-    return {"success": True, "message": "Đã làm sạch bộ nhớ đệm hệ thống (Connection Pool & Temp Cache)."}
+def clear_system_cache(request: Request):
+    """Dọn dẹp thực sự tệp tạm trong media/temp và reset trạng thái cooldown model LLM (Admin)."""
+    _require_roles(request, {"admin", "system admin"})
+    import utils.llm_client as llm_mod
+
+    cleared_cooldowns = len(llm_mod._DEGRADED_MODELS)
+    llm_mod._DEGRADED_MODELS.clear()
+
+    temp_dir = os.path.join(os.path.abspath(os.getenv("MEDIA_DIR", "media")), "temp")
+    deleted_files = 0
+    freed_bytes = 0
+    if os.path.isdir(temp_dir):
+        for fn in os.listdir(temp_dir):
+            fp = os.path.join(temp_dir, fn)
+            if os.path.isfile(fp):
+                try:
+                    sz = os.path.getsize(fp)
+                    os.remove(fp)
+                    deleted_files += 1
+                    freed_bytes += sz
+                except OSError:
+                    pass
+
+    return {
+        "success": True,
+        "deleted_temp_files": deleted_files,
+        "freed_bytes": freed_bytes,
+        "cleared_model_cooldowns": cleared_cooldowns,
+        "message": f"Đã xóa {deleted_files} tệp tạm ({round(freed_bytes / 1024, 1)} KB) và đặt lại {cleared_cooldowns} cooldown model LLM.",
+    }
 
 
 
