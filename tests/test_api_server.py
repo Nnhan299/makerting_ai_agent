@@ -323,19 +323,26 @@ def test_products_and_claims(client):
 
 
 def test_admin_config_and_cache(client):
-    """Kiểm tra quản trị hệ thống: Đọc/Lưu API Keys và Xóa bộ nhớ đệm."""
+    """Kiểm tra quản trị hệ thống: Đọc/Lưu API Keys và Xóa bộ nhớ đệm (với phiên Admin JWT)."""
+    # Đăng xuất phiên Marketing Lead cũ (nếu có) và đăng nhập Admin để xác thực RBAC thật
+    client.post("/api/auth/logout")
+    login_admin = client.post("/api/auth/login", json={"username": "admin", "password": "admin123"})
+    auth_headers = {}
+    if login_admin.status_code == 200 and login_admin.json().get("token"):
+        auth_headers = {"Authorization": f"Bearer {login_admin.json()['token']}"}
+
     # Đọc cấu hình keys
     cfg_res = client.get("/api/config/api-keys")
     assert cfg_res.status_code == 200
     assert "gemini_api_key_configured" in cfg_res.json()
 
     # Lưu cấu hình keys
-    save_res = client.post("/api/config/api-keys", json={
+    save_res = client.post("/api/config/api-keys", headers=auth_headers, json={
         "gemini_api_key": "AIzaSyD_TEST_AUTOMATED_RUNNER_KEY"
     })
     assert save_res.status_code == 200
 
     # Xóa cache
-    cache_res = client.post("/api/admin/clear-cache")
+    cache_res = client.post("/api/admin/clear-cache", headers=auth_headers)
     assert cache_res.status_code == 200
     assert cache_res.json()["success"] is True

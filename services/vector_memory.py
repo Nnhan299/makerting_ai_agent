@@ -14,6 +14,7 @@ import hashlib
 import logging
 from typing import List, Dict, Any, Optional
 from dotenv import load_dotenv
+import numpy as np
 
 from database.connection import get_connection, get_db_type
 
@@ -111,16 +112,42 @@ def embed_text(text: str) -> List[float]:
     return _fallback_deterministic_embedding(text, 768)
 
 
+def _has_pgvector_column(conn, table_name: str, column_name: str = "embedding") -> bool:
+    """Kiểm tra PostgreSQL có cài extension pgvector và cột embedding có kiểu vector hay không (Quyết định 3 Phase 0)."""
+    if get_db_type(conn) != "postgres":
+        return False
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """SELECT udt_name FROM information_schema.columns
+               WHERE table_schema = 'public' AND table_name = %s AND column_name = %s""",
+            (table_name, column_name),
+        )
+        row = cur.fetchone()
+        if not row:
+            return False
+        udt = row["udt_name"] if isinstance(row, dict) else row[0]
+        return str(udt or "").lower() == "vector"
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+    finally:
+        cur.close()
+
+
 def cosine_similarity(v1: List[float], v2: List[float]) -> float:
-    """Tính độ tương đồng cosine giữa 2 vector."""
+    """Tính độ tương đồng cosine nhanh bằng NumPy."""
     if not v1 or not v2 or len(v1) != len(v2):
         return 0.0
-    dot = sum(a * b for a, b in zip(v1, v2))
-    norm1 = math.sqrt(sum(a * a for a in v1))
-    norm2 = math.sqrt(sum(b * b for b in v2))
-    if norm1 == 0.0 or norm2 == 0.0:
+    a = np.asarray(v1, dtype=np.float32)
+    b = np.asarray(v2, dtype=np.float32)
+    denom = float(np.linalg.norm(a) * np.linalg.norm(b))
+    if denom == 0.0:
         return 0.0
-    return max(-1.0, min(1.0, dot / (norm1 * norm2)))
+    return float(max(-1.0, min(1.0, float(np.dot(a, b)) / denom)))
 
 
 def save_brand_memory(
@@ -186,7 +213,43 @@ def search_brand_memory(
     results = []
 
     try:
-        # Lấy các bản ghi của brand_id hoặc brand chung 'default'
+        # Nhánh 1: Native pgvector (<=>) nếu PostgreSQL có extension & cột kiểu vector
+        if _has_pgvector_column(conn, "brand_memory_embeddings"):
+            vec_literal = "[" + ",".join(f"{float(x):.6f}" for x in query_emb) + "]"
+            sql_pgv = (
+                "SELECT id, brand_id, memory_type, channel, original_text, improved_text, feedback_note, "
+                "performance_score, 1.0 - (embedding <=> %s::vector) AS sim "
+                "FROM brand_memory_embeddings WHERE (brand_id = %s OR brand_id = 'default')"
+            )
+            p_pgv: List[Any] = [vec_literal, brand_id]
+            if channel:
+                sql_pgv += " AND channel = %s"
+                p_pgv.append(channel)
+            if memory_type:
+                sql_pgv += " AND memory_type = %s"
+                p_pgv.append(memory_type)
+            sql_pgv += " ORDER BY embedding <=> %s::vector LIMIT %s"
+            p_pgv.extend([vec_literal, int(top_k)])
+            cursor.execute(sql_pgv, tuple(p_pgv))
+            for row in cursor.fetchall():
+                if isinstance(row, dict):
+                    results.append({
+                        "id": row["id"], "brand_id": row["brand_id"], "memory_type": row["memory_type"],
+                        "channel": row["channel"], "original_text": row["original_text"],
+                        "improved_text": row["improved_text"], "feedback_note": row["feedback_note"],
+                        "performance_score": row["performance_score"], "similarity": round(float(row["sim"] or 0.0), 4),
+                        "vector_backend": "pgvector",
+                    })
+                else:
+                    results.append({
+                        "id": row[0], "brand_id": row[1], "memory_type": row[2],
+                        "channel": row[3], "original_text": row[4], "improved_text": row[5],
+                        "feedback_note": row[6], "performance_score": row[7], "similarity": round(float(row[8] or 0.0), 4),
+                        "vector_backend": "pgvector",
+                    })
+            return results
+
+        # Nhánh 2: NumPy Cosine Similarity (chạy mượt trên Windows < 5.000 bản ghi)
         query_sql = "SELECT id, brand_id, memory_type, channel, original_text, improved_text, feedback_note, performance_score, embedding FROM brand_memory_embeddings WHERE (brand_id = %s OR brand_id = 'default')" if get_db_type(conn) == "postgres" else "SELECT id, brand_id, memory_type, channel, original_text, improved_text, feedback_note, performance_score, embedding FROM brand_memory_embeddings WHERE (brand_id = ? OR brand_id = 'default')"
         params = [brand_id]
 
@@ -290,6 +353,28 @@ def search_legal_rules(query: str, top_k: int = 5) -> List[Dict[str, Any]]:
     results = []
 
     try:
+        if _has_pgvector_column(conn, "legal_knowledge_chunks"):
+            vec_literal = "[" + ",".join(f"{float(x):.6f}" for x in query_emb) + "]"
+            cursor.execute(
+                """SELECT id, source_name, article_code, category, content, 1.0 - (embedding <=> %s::vector) AS sim
+                   FROM legal_knowledge_chunks ORDER BY embedding <=> %s::vector LIMIT %s""",
+                (vec_literal, vec_literal, int(top_k)),
+            )
+            for row in cursor.fetchall():
+                if isinstance(row, dict):
+                    results.append({
+                        "id": row["id"], "source_name": row["source_name"], "article_code": row["article_code"],
+                        "category": row["category"], "content": row["content"],
+                        "similarity": round(float(row["sim"] or 0.0), 4), "vector_backend": "pgvector",
+                    })
+                else:
+                    results.append({
+                        "id": row[0], "source_name": row[1], "article_code": row[2],
+                        "category": row[3], "content": row[4],
+                        "similarity": round(float(row[5] or 0.0), 4), "vector_backend": "pgvector",
+                    })
+            return results
+
         cursor.execute("SELECT id, source_name, article_code, category, content, embedding FROM legal_knowledge_chunks")
         rows = cursor.fetchall()
 
