@@ -19,6 +19,20 @@ load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("LLMClient")
 
+# Circuit-breaker theo tiến trình: tạm hạ độ ưu tiên model vừa lỗi 504/404/429 trong 5 phút
+_DEGRADED_MODELS: Dict[str, float] = {}
+_MODEL_COOLDOWN_SEC = 300.0
+
+
+def _order_models_with_cooldown(models):
+    now = time.time()
+    healthy = [m for m in models if (now - _DEGRADED_MODELS.get(m, 0.0)) >= _MODEL_COOLDOWN_SEC]
+    if healthy:
+        return healthy
+    # Nếu mọi model đều vừa vào cooldown tạm thời, vẫn thử lại model bị đánh dấu sớm nhất (không để danh sách rỗng gây lỗi giả)
+    degraded = sorted(models, key=lambda m: _DEGRADED_MODELS.get(m, 0.0))
+    return degraded[:1]
+
 try:
     import google.generativeai as genai
     from google.api_core.exceptions import ResourceExhausted, InvalidArgument, GoogleAPIError
@@ -82,10 +96,14 @@ def extract_json_from_text(text: str) -> Dict[str, Any]:
     raise ValueError(f"Không thể parse JSON từ LLM response: {text_clean[:200]}...")
 
 
+class LLMUnavailableError(RuntimeError):
+    """Ném khi Gemini API chưa cấu hình hoặc tất cả model đều lỗi/vượt hạn mức ở chế độ production."""
+
+
 class LLMClient:
     """
     Giao tiếp với Google Gemini API với cơ chế retry, format JSON chuẩn,
-    tự động fallback models và demo fallback mode.
+    tự động fallback models, theo dõi token thật và tắt mock ở production path (A3.8).
     """
     def __init__(self, model_name: str = None, temperature: float = 0.7, max_retries: int = 3):
         self.api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -93,14 +111,16 @@ class LLMClient:
         self.model_name = model_name or os.getenv("GEMINI_MODEL", os.getenv("LLM_MODEL", "gemini-3.6-flash"))
         self.temperature = temperature
         self.max_retries = max_retries
+        self.last_usage: Dict[str, Any] = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": None}
         
-        # Danh sách fallback models theo thứ tự ưu tiên
+        # Danh sách fallback models theo thứ tự ưu tiên tốc độ & độ ổn định thực tế
         self.fallback_models = [
             self.model_name,
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite",
+            "gemini-flash-lite-latest",
             "gemini-3.6-flash",
-            "gemini-3.8-flash",
-            "gemini-2.5-flash",
-            "gemini-flash-latest"
+            "gemini-flash-latest",
         ]
         # Loại bỏ trùng lặp
         self.fallback_models = list(dict.fromkeys(self.fallback_models))
@@ -113,7 +133,31 @@ class LLMClient:
             except Exception as e:
                 logger.error(f"Lỗi khi cấu hình Gemini API: {e}")
         else:
-            logger.warning("GEMINI_API_KEY chưa được cấu hình. Hệ thống sẽ kích hoạt Demo Generator thông minh khi gọi AI.")
+            logger.warning("GEMINI_API_KEY chưa được cấu hình (chỉ dùng mock khi TESTING=1).")
+
+    def _allow_mock_fallback(self) -> bool:
+        """Quy tắc A3.8: Chỉ cho phép mock trong môi trường kiểm thử (TESTING=1) hoặc khi bật ALLOW_MOCK_LLM=1 rõ ràng."""
+        return os.getenv("TESTING") == "1" or os.getenv("ALLOW_MOCK_LLM") == "1"
+
+    def _record_usage(self, response: Any, model_name: str) -> None:
+        """Ghi nhận số token thực tế từ Gemini usage_metadata (không gán cứng số giả)."""
+        in_tok = 0
+        out_tok = 0
+        try:
+            um = getattr(response, "usage_metadata", None)
+            if um is not None:
+                in_tok = int(getattr(um, "prompt_token_count", 0) or 0)
+                out_tok = int(getattr(um, "candidates_token_count", 0) or 0)
+        except Exception:
+            pass
+        # Ước tính chi phí Flash tham khảo (~$0.075/1M input, ~$0.30/1M output)
+        est_cost = round((in_tok * 0.000000075) + (out_tok * 0.0000003), 6)
+        self.last_usage = {
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cost_usd": est_cost,
+            "model": model_name,
+        }
 
     def _call_gemini_model(self, model_name: str, system_prompt: str, user_prompt: str, is_json: bool = False) -> str:
         """Gọi một model cụ thể của Gemini."""
@@ -133,7 +177,8 @@ class LLMClient:
             generation_config=generation_config
         )
 
-        response = model.generate_content(user_prompt)
+        response = model.generate_content(user_prompt, request_options={"timeout": 20})
+        self._record_usage(response, model_name)
         if not response or not hasattr(response, "text"):
             # Kiểm tra candidate text nếu có
             if hasattr(response, "candidates") and response.candidates:
@@ -145,45 +190,63 @@ class LLMClient:
 
     def call(self, system_prompt: str, user_prompt: str) -> str:
         """Gọi Gemini API trả về text response có retry & model fallback."""
-        if not self.is_configured:
+        self.last_usage = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": None}
+        if os.getenv("TESTING") == "1" and os.getenv("RUN_LIVE_PROVIDER_TESTS") != "1":
             return self._generate_mock_response(system_prompt, user_prompt, as_json=False)
+        if not self.is_configured:
+            if self._allow_mock_fallback():
+                return self._generate_mock_response(system_prompt, user_prompt, as_json=False)
+            raise LLMUnavailableError("Chưa cấu hình GEMINI_API_KEY trong biến môi trường backend.")
 
         last_error = None
-        for current_model in self.fallback_models:
+        for current_model in _order_models_with_cooldown(self.fallback_models):
             delay = 1
             for attempt in range(1, self.max_retries + 1):
                 try:
                     logger.info(f"Gọi Gemini API [{current_model}] (Lần {attempt}/{self.max_retries})...")
-                    return self._call_gemini_model(current_model, system_prompt, user_prompt, is_json=False)
+                    out = self._call_gemini_model(current_model, system_prompt, user_prompt, is_json=False)
+                    _DEGRADED_MODELS.pop(current_model, None)
+                    return out
                 except (ResourceExhausted, GoogleAPIError, ConnectionError, TimeoutError, Exception) as e:
                     err_str = str(e).lower()
                     logger.warning(f"Lỗi khi gọi model {current_model} (Lần {attempt}): {e}")
                     last_error = e
-                    # Nếu model trả về 404 (deprecated/không hỗ trợ) hoặc 429 (hết quota), chuyển ngay sang model dự phòng kế tiếp
-                    if "404" in err_str or "not found" in err_str or "no longer available" in err_str or "429" in err_str or "quota" in err_str:
+                    # Nếu model trả về 404 (deprecated/không hỗ trợ) hoặc 429/504/503, đánh dấu cooldown và chuyển model kế tiếp
+                    if any(k in err_str for k in ("404", "not found", "no longer available", "429", "quota", "deadline", "timed out", "503", "504")):
+                        _DEGRADED_MODELS[current_model] = time.time()
                         break
                     time.sleep(delay)
                     delay *= 2
 
-        logger.error(f"Đã thử qua tất cả models nhưng không thành công. Sử dụng Smart Demo Fallback. Lỗi: {last_error}")
-        return self._generate_mock_response(system_prompt, user_prompt, as_json=False)
+        if self._allow_mock_fallback():
+            logger.warning(f"[TESTING] Fallback sang mock response. Lỗi: {last_error}")
+            return self._generate_mock_response(system_prompt, user_prompt, as_json=False)
+        raise LLMUnavailableError(f"Tất cả Gemini models tạm thời không khả dụng (429/timeout): {last_error}")
 
     def call_json(self, system_prompt: str, user_prompt: str) -> Dict[str, Any]:
         """Gọi Gemini API và đảm bảo trả về dictionary/JSON hợp lệ."""
-        if not self.is_configured:
-            logger.info("Chưa có API key, kích hoạt Smart Demo Response cho Agent.")
+        self.last_usage = {"input_tokens": 0, "output_tokens": 0, "cost_usd": 0.0, "model": None}
+        if os.getenv("TESTING") == "1" and os.getenv("RUN_LIVE_PROVIDER_TESTS") != "1":
+            logger.info("[TESTING] Dùng mock JSON response (tránh đốt quota Gemini trong automated test).")
             raw_mock = self._generate_mock_response(system_prompt, user_prompt, as_json=True)
             return extract_json_from_text(raw_mock)
+        if not self.is_configured:
+            if self._allow_mock_fallback():
+                logger.info("[TESTING] Chưa có API key, dùng mock JSON response trong môi trường test.")
+                raw_mock = self._generate_mock_response(system_prompt, user_prompt, as_json=True)
+                return extract_json_from_text(raw_mock)
+            raise LLMUnavailableError("Chưa cấu hình GEMINI_API_KEY trong biến môi trường backend.")
 
         last_error = None
         current_prompt = user_prompt
-        for current_model in self.fallback_models:
+        for current_model in _order_models_with_cooldown(self.fallback_models):
             delay = 2
             for attempt in range(1, self.max_retries + 1):
                 try:
                     logger.info(f"Gọi Gemini JSON API [{current_model}] (Lần {attempt}/{self.max_retries})...")
                     raw_text = self._call_gemini_model(current_model, system_prompt, current_prompt, is_json=True)
                     result = extract_json_from_text(raw_text)
+                    _DEGRADED_MODELS.pop(current_model, None)
                     return result
                 except ValueError as ve:
                     logger.warning(f"Lỗi parse JSON [{current_model}] (Lần {attempt}): {ve}")
@@ -199,14 +262,17 @@ class LLMClient:
                     err_str = str(e).lower()
                     logger.warning(f"Lỗi API [{current_model}] (Lần {attempt}): {e}")
                     last_error = e
-                    if "404" in err_str or "not found" in err_str or "no longer available" in err_str or "429" in err_str or "quota" in err_str:
+                    if any(k in err_str for k in ("404", "not found", "no longer available", "429", "quota", "deadline", "timed out", "503", "504")):
+                        _DEGRADED_MODELS[current_model] = time.time()
                         break
                     time.sleep(delay)
                     delay *= 2
 
-        logger.warning(f"Không thể kết nối Gemini API, kích hoạt Smart Demo Response. Lỗi: {last_error}")
-        raw_mock = self._generate_mock_response(system_prompt, user_prompt, as_json=True)
-        return extract_json_from_text(raw_mock)
+        if self._allow_mock_fallback():
+            logger.warning(f"[TESTING] Fallback sang mock JSON response. Lỗi: {last_error}")
+            raw_mock = self._generate_mock_response(system_prompt, user_prompt, as_json=True)
+            return extract_json_from_text(raw_mock)
+        raise LLMUnavailableError(f"Tất cả Gemini models tạm thời không khả dụng (429/timeout): {last_error}")
 
     def generate(self, prompt: str, system_instruction: str = "") -> Any:
         """Phương thức thực thi chuẩn hóa cho các Agent v3.0, tự động parse JSON."""

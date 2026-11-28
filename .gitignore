@@ -30,12 +30,18 @@ Thumbs.db
 # Byte-compiled
 *.pyc
 
-# Local project documents & unrelated large archives
+# Local project documents, markdown notes, review files & IDE agent skills
 DoAnChuyenNganhCNPM/
 docs/
+*.md
+*.doc
+*.docx
 *.pdf
 ~$*
 *.zip
+.agent/
+.agents/
+scripts/compliance_evaluation_result.json
 
 # Excluded project documents and private development assets
 Bao_Cao_Do_An_Tot_Nghiep.docx
@@ -47,10 +53,20 @@ figma_exports/
 
 
 
-# AuraAI v3 — media sinh ra lúc chạy (giữ lại video mẫu 999.mp4 cho test)
+# AuraAI v3 — media sinh ra lúc chạy (giữ lại video mẫu 999.mp4 và nhạc nền media/bgm/)
 media/temp/
 media/uploads/
+media/generated_images/
+media/products/
+media/research_docs/
+media/uploaded_koc/
+media/video_scenes/
 media/*.mp3
 media/generated_videos/*.mp4
+media/generated_videos/*.srt
+media/generated_videos/projects/
 !media/generated_videos/999.mp4
 frontend/dist/
+
+# Local JWT secret key
+data/.jwt_secret

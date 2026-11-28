@@ -22,17 +22,102 @@ logger = logging.getLogger("SchedulerService")
 _SCHEDULER: Optional[BackgroundScheduler] = None
 
 
-def publish_post_now(post_id: int) -> Dict[str, Any]:
+def _resolve_local_media_path(media_url: Optional[str]) -> Optional[str]:
+    """Giải mã an toàn URL /media/... sang đường dẫn cục bộ tồn tại trên đĩa."""
+    if not media_url or not isinstance(media_url, str):
+        return None
+    val = media_url.strip()
+    media_root = os.path.abspath(os.getenv("MEDIA_DIR", "media"))
+    if val.startswith("/media/"):
+        rel = val[len("/media/"):].lstrip("/\\")
+        cand = os.path.abspath(os.path.join(media_root, rel))
+    elif os.path.isabs(val):
+        cand = os.path.abspath(val)
+    else:
+        cand = os.path.abspath(os.path.join(media_root, val))
+    try:
+        if os.path.commonpath([media_root, cand]) != media_root:
+            return None
+    except ValueError:
+        return None
+    return cand if os.path.isfile(cand) else None
+
+
+def _find_post_video_path(conn, post_id: int) -> str:
+    """Tìm tệp video MP4 đã dựng gần nhất của bài viết từ DB hoặc thư mục generated_videos."""
+    is_pg = get_db_type(conn) == "postgres"
+    ph = "%s" if is_pg else "?"
+    cur = conn.cursor()
+    try:
+        try:
+            cur.execute(
+                f"SELECT output_video_url FROM video_generation_jobs WHERE post_id = {ph} AND status = 'succeeded' AND output_video_url IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (post_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                vurl = row["output_video_url"] if isinstance(row, dict) else row[0]
+                resolved = _resolve_local_media_path(vurl)
+                if resolved:
+                    return resolved
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        try:
+            cur.execute(
+                f"SELECT file_path, file_url FROM media_assets WHERE post_id = {ph} AND asset_type IN ('generated_video', 'video', 'short_video') ORDER BY id DESC LIMIT 1",
+                (post_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                fpath = row["file_path"] if isinstance(row, dict) else row[0]
+                furl = row["file_url"] if isinstance(row, dict) else row[1]
+                resolved = _resolve_local_media_path(furl) or _resolve_local_media_path(fpath)
+                if resolved:
+                    return resolved
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        cur.close()
+
+    fallback = os.path.join(os.path.abspath(os.getenv("MEDIA_DIR", "media")), "generated_videos", f"{post_id}.mp4")
+    return fallback if os.path.isfile(fallback) else ""
+
+
+def publish_post_now(post_id: int, force: bool = False) -> Dict[str, Any]:
     """
     Xuất bản ngay lập tức một bài viết lên nền tảng xã hội tương ứng.
+    - Tuân thủ Quy tắc A3.13: Chặn xuất bản nếu bài viết chưa được người dùng phê duyệt (Approved/Published).
+    - Tự động đính kèm tệp ảnh thật (`media_url`) hoặc tệp video MP4 thật đã dựng từ DB.
     """
     conn = get_connection()
     is_pg = get_db_type(conn) == "postgres"
     cursor = conn.cursor()
     try:
-        # Lấy thông tin bài viết
+        # Lấy thông tin bài viết kèm media_url
         param_ph = "%s" if is_pg else "?"
-        cursor.execute(f"SELECT id, campaign_id, stage, channel, title, content, scheduled_date, status FROM campaign_posts WHERE id = {param_ph}", (post_id,))
+        try:
+            cursor.execute(
+                f"SELECT id, campaign_id, stage, channel, title, content, scheduled_date, status, media_url FROM campaign_posts WHERE id = {param_ph}",
+                (post_id,),
+            )
+            has_media_col = True
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            cursor.execute(
+                f"SELECT id, campaign_id, stage, channel, title, content, scheduled_date, status FROM campaign_posts WHERE id = {param_ph}",
+                (post_id,),
+            )
+            has_media_col = False
+
         row = cursor.fetchone()
         if not row:
             raise ValueError(f"Không tìm thấy bài viết #{post_id}")
@@ -43,35 +128,45 @@ def publish_post_now(post_id: int) -> Dict[str, Any]:
             p_chan = row["channel"]
             p_title = row["title"]
             p_content = row["content"]
+            p_status = row.get("status") or "Pending"
+            p_media_url = row.get("media_url")
         else:
-            p_id, p_cid, _, p_chan, p_title, p_content, _, _ = row
+            p_id, p_cid, _, p_chan, p_title, p_content, _, p_status = row[:8]
+            p_media_url = row[8] if (has_media_col and len(row) > 8) else None
+
+        # Quy tắc A3.13: Không xuất bản bài chưa được phê duyệt (trừ khi force=True)
+        if not force and str(p_status or "").strip() not in ("Approved", "Published"):
+            raise PermissionError(
+                f"Bài viết #{post_id} đang ở trạng thái '{p_status}'. Vui lòng phê duyệt (Approved) trước khi xuất bản."
+            )
+
+        local_image_path = _resolve_local_media_path(p_media_url)
+        local_video_path = _find_post_video_path(conn, p_id)
 
         channel_lower = (p_chan or "").lower()
         pub_res = {}
 
         if "youtube" in channel_lower or "short" in channel_lower:
-            # Đăng lên YouTube Shorts
             pub_res = upload_short(
-                video_path="",  # Hoặc video dựng sẵn nếu có
+                video_path=local_video_path,
                 title=p_title or f"AuraAI Short #{p_id}",
-                description=p_content
+                description=p_content,
             )
             platform = "youtube_shorts"
             ext_id = pub_res.get("video_id")
             post_url = pub_res.get("post_url")
         elif "reel" in channel_lower:
-            # Đăng lên Facebook Reels
             pub_res = publish_reel(
-                video_path="",
-                description=f"{p_title}\n\n{p_content}"
+                video_path=local_video_path,
+                description=f"{p_title}\n\n{p_content}",
             )
             platform = "facebook_reels"
             ext_id = pub_res.get("external_post_id")
             post_url = pub_res.get("post_url")
         else:
-            # Đăng lên Facebook Page
             pub_res = publish_text_or_photo(
-                message=f"{p_title}\n\n{p_content}"
+                message=f"{p_title}\n\n{p_content}",
+                image_path=local_image_path,
             )
             platform = "facebook_page"
             ext_id = pub_res.get("external_post_id")
@@ -83,32 +178,38 @@ def publish_post_now(post_id: int) -> Dict[str, Any]:
             (post_id,)
         )
 
-        # Lưu thông tin theo dõi vào published_posts_metrics
+        pub_mode = (pub_res or {}).get("mode", "simulated")
+        # Lưu thông tin theo dõi vào published_posts_metrics (gắn rõ mode live vs simulated)
         if is_pg:
             cursor.execute(
                 """INSERT INTO published_posts_metrics 
-                   (post_id, platform, external_post_id, post_url, status, performance_tier, published_at, last_synced_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                   (post_id, platform, external_post_id, post_url, status, performance_tier, mode, data_source, published_at, last_synced_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                    RETURNING id""",
-                (post_id, platform, ext_id, post_url, "Published", "medium")
+                (post_id, platform, ext_id, post_url, "Published", "medium", pub_mode, f"{platform}_publish")
             )
         else:
             now_iso = datetime.now().isoformat()
             cursor.execute(
                 """INSERT INTO published_posts_metrics 
-                   (post_id, platform, external_post_id, post_url, status, performance_tier, published_at, last_synced_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (post_id, platform, ext_id, post_url, "Published", "medium", now_iso, now_iso)
+                   (post_id, platform, external_post_id, post_url, status, performance_tier, mode, data_source, published_at, last_synced_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (post_id, platform, ext_id, post_url, "Published", "medium", pub_mode, f"{platform}_publish", now_iso, now_iso)
             )
 
         conn.commit()
-        logger.info(f"Đã xuất bản thành công bài viết #{post_id} lên {platform}: {post_url}")
+        logger.info(f"Đã xuất bản thành công bài viết #{post_id} lên {platform} (mode={pub_mode}): {post_url}")
         return {
             "success": True,
+            "status": "Published",
             "post_id": post_id,
             "platform": platform,
             "external_post_id": ext_id,
             "post_url": post_url,
+            "mode": pub_mode,
+            "simulated": pub_mode == "simulated",
+            "attached_image": bool(local_image_path),
+            "attached_video": bool(local_video_path),
             "published_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
     finally:
@@ -165,6 +266,7 @@ def sync_post_metrics_now(post_id: int) -> Dict[str, Any]:
         comments = metrics.get("comments", 0)
         shares = metrics.get("shares", 0)
         views = metrics.get("views", 0)
+        sync_mode = metrics.get("mode") or ("simulated" if (not ext_id or str(ext_id).startswith(("fb_post_", "fb_reel_", "yt_short_", "auto_sync_"))) else "live")
 
         # Tính điểm tương tác tổng hợp
         engagement_score = likes * 1.0 + comments * 2.5 + shares * 4.0 + views * 0.05
@@ -175,28 +277,30 @@ def sync_post_metrics_now(post_id: int) -> Dict[str, Any]:
         else:
             tier = "low"
 
-        # Cập nhật vào DB
+        # Cập nhật vào DB (lưu rõ mode để tách bạch dữ liệu mô phỏng khỏi tổng hợp KPI thật)
         if is_pg:
             cursor.execute(
                 """UPDATE published_posts_metrics 
-                   SET likes = %s, comments = %s, shares = %s, views = %s, performance_tier = %s, last_synced_at = CURRENT_TIMESTAMP
+                   SET likes = %s, comments = %s, shares = %s, views = %s, performance_tier = %s, mode = %s, data_source = %s, last_synced_at = CURRENT_TIMESTAMP
                    WHERE id = %s""",
-                (likes, comments, shares, views, tier, m_id)
+                (likes, comments, shares, views, tier, sync_mode, f"{platform}_sync", m_id)
             )
         else:
             now_iso = datetime.now().isoformat()
             cursor.execute(
                 """UPDATE published_posts_metrics 
-                   SET likes = ?, comments = ?, shares = ?, views = ?, performance_tier = ?, last_synced_at = ?
+                   SET likes = ?, comments = ?, shares = ?, views = ?, performance_tier = ?, mode = ?, data_source = ?, last_synced_at = ?
                    WHERE id = ?""",
-                (likes, comments, shares, views, tier, now_iso, m_id)
+                (likes, comments, shares, views, tier, sync_mode, f"{platform}_sync", now_iso, m_id)
             )
         conn.commit()
 
         # VÒNG LẶP HỌC HỎI KHÉP KÍN (CLOSED-LOOP LEARNING):
-        # Nếu bài đạt tier 'high', tự động lưu vào Brand Memory để Agent 2 học theo
+        # CHỈ nạp vào Brand Memory khi số liệu đến từ nền tảng THẬT (mode == 'live'),
+        # tuyệt đối KHÔNG nạp dữ liệu mô phỏng (simulated) để tránh nhiễm độc Brand Memory.
         learned = False
-        if tier == "high":
+        learned_note = ""
+        if tier == "high" and sync_mode == "live":
             cursor.execute(f"SELECT content, channel, campaign_id FROM campaign_posts WHERE id = {param_ph}", (post_id,))
             p_row = cursor.fetchone()
             if p_row:
@@ -209,25 +313,31 @@ def sync_post_metrics_now(post_id: int) -> Dict[str, Any]:
                         memory_type="top_performing",
                         improved_text=p_cnt,
                         channel=p_chan,
-                        feedback_note=f"Bài đăng đạt tương tác cao ({tier.upper()}): {likes} likes, {comments} cmt, {shares} shares.",
+                        feedback_note=f"Bài đăng thật đạt tương tác cao ({tier.upper()}): {likes} likes, {comments} cmt, {shares} shares.",
                         performance_score=engagement_score
                     )
                     learned = True
-                    logger.info(f"ĐÃ TỰ ĐỘNG HỌC HỎI bài viết #{post_id} vào Brand Memory (tier: high)")
+                    learned_note = "Đã nạp vào Brand Memory từ số liệu thật (mode=live)."
+                    logger.info(f"ĐÃ TỰ ĐỘNG HỌC HỎI bài viết #{post_id} vào Brand Memory (tier: high, mode: live)")
                 except Exception as e_mem:
                     logger.warning(f"Lỗi khi lưu memory: {e_mem}")
+        elif tier == "high" and sync_mode != "live":
+            learned_note = "Bỏ qua nạp Brand Memory vì chỉ số đang ở chế độ mô phỏng (mode=simulated)."
 
         return {
             "success": True,
             "post_id": post_id,
             "platform": platform,
+            "mode": sync_mode,
+            "simulated": sync_mode == "simulated",
             "likes": likes,
             "comments": comments,
             "shares": shares,
             "views": views,
             "performance_tier": tier,
             "engagement_score": round(engagement_score, 1),
-            "learned_to_brand_memory": learned
+            "learned_to_brand_memory": learned,
+            "learned_note": learned_note,
         }
     finally:
         conn.close()

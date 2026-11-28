@@ -57,11 +57,12 @@ export default function App() {
     return defaultUsers[0];
   });
 
-  // Authentication Session State
+  // Authentication Session State (yêu cầu đồng thời user và JWT token thật)
   const [isAuthenticated, setIsAuthenticated] = useState(() => {
     try {
       const saved = localStorage.getItem('aura_active_user');
-      return !!saved;
+      const tok = localStorage.getItem('aura_token');
+      return !!(saved && tok && tok !== 'demo_token');
     } catch (e) {
       return false;
     }
@@ -75,8 +76,9 @@ export default function App() {
     } catch (e) {}
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
     try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
       localStorage.removeItem('aura_active_user');
       localStorage.removeItem('aura_token');
     } catch (e) {}
@@ -92,155 +94,27 @@ export default function App() {
     setUserDropdownOpen(false);
   };
 
-  // Global campaigns list (initially fallback, then populated from DB)
-  const [campaigns, setCampaigns] = useState([
-    {
-      id: 1,
-      sku: 'CAM-2026-PG01',
-      name: 'Serum PureGlow 2026',
-      product_name: 'Serum Niacinamide + Zinc Duo',
-      target_audience: 'Gen Z Skincare • Độ tuổi: 18 - 25',
-      budget: '$15,000 USD',
-      status: 'In-Progress',
-      compliance_rate: 98.4,
-      posts_count: 12,
-      channels: ['TikTok', 'Instagram', 'Facebook'],
-      start_date: '2026-10-10',
-      end_date: '2026-11-10'
-    },
-    {
-      id: 2,
-      sku: 'CAM-2026-RT02',
-      name: 'Kem Dưỡng Retinol Phục Hồi 2026',
-      product_name: 'Kem Dưỡng Retinol 0.5% + Peptide',
-      target_audience: 'Phụ nữ 25 - 40 • Chống lão hóa & Nếp nhăn',
-      budget: '$12,500 USD',
-      status: 'Approved',
-      compliance_rate: 99.1,
-      posts_count: 8,
-      channels: ['Facebook', 'Instagram'],
-      start_date: '2026-11-01',
-      end_date: '2026-12-01'
-    },
-    {
-      id: 3,
-      sku: 'CAM-2026-MC03',
-      name: 'Tẩy Trang Dịu Nhẹ Micellar Pure',
-      product_name: 'Nước Tẩy Trang Cúc La Mã',
-      target_audience: 'Học sinh, sinh viên 16 - 24 • Da mụn nhạy cảm',
-      budget: '$8,000 USD',
-      status: 'Draft',
-      compliance_rate: 94.0,
-      posts_count: 6,
-      channels: ['TikTok', 'Instagram'],
-      start_date: '2026-11-15',
-      end_date: '2026-12-15'
-    },
-    {
-      id: 4,
-      sku: 'CAM-2025-TT04',
-      name: 'Bộ Trị Mụn Tràm Trà TeaTree 2025',
-      product_name: 'Bộ Trị Mụn Tràm Trà TeaTree & Zinc Duo',
-      target_audience: 'Học sinh, sinh viên 15 - 22 • Da dầu mụn dậy thì',
-      budget: '$12,000 USD',
-      status: 'Completed',
-      compliance_rate: 97.2,
-      posts_count: 18,
-      channels: ['TikTok', 'Instagram'],
-      start_date: '2025-08-01',
-      end_date: '2025-09-01'
-    },
-    {
-      id: 5,
-      sku: 'CAM-2025-GX05',
-      name: 'Gel Rửa Mặt Trà Xanh Detox Pure 2025',
-      product_name: 'Gel Rửa Mặt Trà Xanh BHA 1%',
-      target_audience: 'Nhân viên văn phòng 22 - 30 • Làm sạch sâu lỗ chân lông',
-      budget: '$14,500 USD',
-      status: 'Completed',
-      compliance_rate: 96.8,
-      posts_count: 24,
-      channels: ['Facebook', 'TikTok', 'Instagram'],
-      start_date: '2025-09-15',
-      end_date: '2025-10-30'
-    }
-  ]);
+  // Global campaigns & posts list (100% populated from Database/API — no hardcoded sample rows)
+  const [campaigns, setCampaigns] = useState([]);
+  const [currentCampaign, setCurrentCampaign] = useState(null);
+  const [linkedMarketReportId, setLinkedMarketReportId] = useState(null);
+  const [posts, setPosts] = useState([]);
 
-  const [currentCampaign, setCurrentCampaign] = useState(campaigns[0]);
-
-  // Global posts list
-  const [posts, setPosts] = useState([
-    {
-      id: 1,
-      day: 13,
-      date_str: 'Thứ Ba, 13/10/2026',
-      title: 'Đánh thức làn da căng bóng chuẩn thủy tinh chỉ sau 14 ngày',
-      hook: '#SecretDrop: 3 giọt tinh chất phục hồi màng ẩm',
-      stage: 'Teaser',
-      channel: 'TikTok',
-      status: 'Approved',
-      compliance_score: 98,
-      scheduled_time: '19:30',
-      media_url: 'https://images.unsplash.com/photo-1620916566398-39f1143ab7be?w=600&auto=format&fit=crop&q=80',
-      copy: 'Đánh thức làn da căng bóng chuẩn thủy tinh chỉ sau 14 ngày cùng Siêu Tinh Chất Phục Hồi PureGlow Serum 2026! Công thức Niacinamide 10% kết hợp Ceramide tinh khiết giúp củng cố hàng rào ẩm tự nhiên.'
-    },
-    {
-      id: 2,
-      day: 14,
-      date_str: 'Thứ Tư, 14/10/2026',
-      title: 'Hé lộ thành phần Niacinamide 10% + Zinc Duo',
-      hook: 'Khoa học làn da: Tại sao Ceramide là chìa khóa phục hồi?',
-      stage: 'Teaser',
-      channel: 'Facebook',
-      status: 'Approved',
-      compliance_score: 95,
-      scheduled_time: '20:00',
-      media_url: 'https://images.unsplash.com/photo-1556228720-195a672e8a03?w=600&auto=format&fit=crop&q=80',
-      copy: 'Thời tiết giao mùa khiến da bạn khô ráp, mẩn đỏ và căng rát? Đừng bỏ qua những tín hiệu cảnh báo này. Cùng PureGlow khám phá công thức cấp ẩm đa tầng.'
-    },
-    {
-      id: 3,
-      day: 15,
-      date_str: 'Thứ Năm, 15/10/2026',
-      title: 'Serum Glow & Kháng Viêm Dịu Nhẹ Cho Da Nhạy Cảm',
-      hook: 'Chất serum mỏng nhẹ thấm sâu không bết dính',
-      stage: 'Teaser',
-      channel: 'TikTok',
-      status: 'Pending',
-      compliance_score: 92,
-      scheduled_time: '18:45',
-      media_url: 'https://images.unsplash.com/photo-1512290900672-1f41e57c66d8?w=600&auto=format&fit=crop&q=80',
-      copy: 'Da nhạy cảm cần sự chăm sóc đặc biệt. Trải nghiệm cảm giác nhẹ tênh ngay sau khi thoa với công nghệ Micro-Drop độc quyền.'
-    },
-    {
-      id: 4,
-      day: 16,
-      date_str: 'Thứ Sáu, 16/10/2026',
-      title: 'Carousel: Routine 7 ngày phục hồi màng ẩm chuyên sâu',
-      hook: '4 Bước chuẩn y khoa từ chuyên gia da liễu',
-      stage: 'Launch',
-      channel: 'Instagram',
-      status: 'Approved',
-      compliance_score: 98,
-      scheduled_time: '12:00',
-      media_url: 'https://images.unsplash.com/photo-1522337360788-8b13dee7a37e?w=600&auto=format&fit=crop&q=80',
-      copy: 'Khám phá bí mật phức hợp B5 + HA Nano đa tầng. Serum PureGlow mang lại hiệu quả thẩm thấu sâu đến tầng trung bì.'
-    },
-    {
-      id: 5,
-      day: 17,
-      date_str: 'Thứ Bảy, 17/10/2026',
-      title: 'KOC Unboxing Box Quà Hạn Giờ 100 Suất Ra Mắt',
-      hook: 'Ưu đãi đặc biệt mở bán tuần lễ vàng',
-      stage: 'Launch',
-      channel: 'TikTok',
-      status: 'Approved',
-      compliance_score: 96,
-      scheduled_time: '20:15',
-      media_url: 'https://images.unsplash.com/photo-1556228720-195a672e8a03?w=600&auto=format&fit=crop&q=80',
-      copy: 'Chỉ còn 48H: Nhận ngay quà tặng trải nghiệm giới hạn cho 100 đơn hàng đầu tiên trong tuần lễ ra mắt chính thức!'
+  const refreshPostsFromDb = async () => {
+    const remotePosts = await fetchPosts();
+    if (Array.isArray(remotePosts)) {
+      setPosts(remotePosts.map((p) => {
+        const dtStr = p.scheduled_date || '';
+        const dayNum = dtStr && /^\d{4}-\d{2}-\d{2}/.test(dtStr) ? parseInt(dtStr.slice(8, 10), 10) : null;
+        return {
+          ...p,
+          day: dayNum,
+          date_str: dtStr ? `Ngày ${dtStr}` : 'Chưa lên lịch',
+          copy: p.content || '',
+        };
+      }));
     }
-  ]);
+  };
 
   // Load live data from PostgreSQL / SQLite on mount
   useEffect(() => {
@@ -251,32 +125,27 @@ export default function App() {
         setDbInfo({
           engine: health.engine || (health.is_postgres ? 'PostgreSQL 16' : 'SQLite 3 Fallback'),
           status: health.status || 'connected',
-          latency_ms: health.latency_ms || 22
+          latency_ms: health.latency_ms ?? 0
         });
       }
 
       // 2. Fetch live campaigns
       const remoteCamps = await fetchCampaigns();
-      if (remoteCamps && remoteCamps.length > 0) {
+      if (Array.isArray(remoteCamps)) {
         setCampaigns(remoteCamps);
-        // Find PureGlow or first
-        const pg = remoteCamps.find(c => c.name.includes('PureGlow')) || remoteCamps[0];
-        setCurrentCampaign(pg);
+        if (remoteCamps.length > 0) {
+          setCurrentCampaign(prev => prev && remoteCamps.some(c => c.id === prev.id) ? prev : remoteCamps[0]);
+        } else {
+          setCurrentCampaign(null);
+        }
       }
 
       // 3. Fetch live posts
-      const remotePosts = await fetchPosts();
-      if (remotePosts && remotePosts.length > 0) {
-        setPosts(remotePosts.map((p, idx) => ({
-          ...p,
-          day: 13 + (idx % 6),
-          date_str: `Ngày ${p.scheduled_date || '2026-10-15'}`
-        })));
-      }
+      await refreshPostsFromDb();
 
       // 4. Fetch live users from PostgreSQL
       const remoteUsers = await fetchUsers();
-      if (remoteUsers && remoteUsers.length > 0) {
+      if (Array.isArray(remoteUsers) && remoteUsers.length > 0) {
         setUsers(remoteUsers);
         setCurrentUser(prev => {
           const found = remoteUsers.find(u => u.id === prev.id || u.username === prev.username);
@@ -374,7 +243,7 @@ export default function App() {
               className="flex items-center gap-2 bg-slate-50 hover:bg-slate-100 border border-slate-200/90 px-2.5 py-1.5 rounded-lg text-xs font-semibold text-slate-700 cursor-pointer transition select-none"
             >
               <span className="w-2 h-2 rounded-full bg-emerald-500" />
-              <span className="max-w-[140px] truncate">{currentCampaign?.name || 'Serum PureGlow 2026'}</span>
+              <span className="max-w-[140px] truncate">{currentCampaign?.name || 'Chưa chọn chiến dịch'}</span>
               <ChevronDown className="w-3 h-3 text-slate-400" />
             </button>
 
@@ -552,7 +421,14 @@ export default function App() {
       <main className="flex-1 p-4 lg:p-5 max-w-[1700px] w-full mx-auto">
         
         {activeNav === 'Market Analysis' && (
-          <MarketAnalysis currentCampaign={currentCampaign} />
+          <MarketAnalysis
+            currentCampaign={currentCampaign}
+            currentUser={currentUser}
+            onSendToCampaignBuilder={(reportId) => {
+              setLinkedMarketReportId(reportId);
+              setActiveNav('Campaigns');
+            }}
+          />
         )}
 
         {activeNav === 'AI Pipeline' && (
@@ -569,8 +445,15 @@ export default function App() {
           <Campaigns 
             campaigns={campaigns}
             setCampaigns={setCampaigns}
+            currentUser={currentUser}
+            linkedMarketReportId={linkedMarketReportId}
+            onClearLinkedMarketReport={() => setLinkedMarketReportId(null)}
             onSelectCampaign={(camp) => {
               setCurrentCampaign(camp);
+            }}
+            onRefreshCampaigns={async () => {
+              const updated = await fetchCampaigns();
+              if (updated && updated.length > 0) setCampaigns(updated);
             }}
             onNavigateToStudio={() => setActiveNav('AI Pipeline')}
             onNavigateToCalendar={() => setActiveNav('Calendar & Review')}
@@ -581,19 +464,20 @@ export default function App() {
         )}
 
         {activeNav === 'Brand Rules' && (
-          <BrandRules />
+          <BrandRules currentUser={currentUser} />
         )}
 
         {activeNav === 'Calendar & Review' && (
           <CalendarReview 
             posts={posts}
             setPosts={setPosts}
+            currentCampaign={currentCampaign}
             onNavigateToStudio={() => setActiveNav('AI Pipeline')}
           />
         )}
 
         {activeNav === 'Performance & Control' && (
-          <PerformanceControl campaigns={campaigns} />
+          <PerformanceControl campaigns={campaigns} posts={posts} onRefreshPosts={refreshPostsFromDb} />
         )}
 
         {activeNav === 'Video Studio' && (

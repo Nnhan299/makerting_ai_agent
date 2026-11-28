@@ -3,7 +3,9 @@ import '../brand-rules.css';
 import { 
   fetchBrandRules, 
   createBrandRuleApi, 
-  updateBrandRuleApi 
+  updateBrandRuleApi,
+  fetchBrandMemory,
+  deleteBrandMemory,
 } from '../api';
 
 const COMPLIANCE_RULES = [
@@ -46,13 +48,52 @@ const PACK_LABELS = {
   brand: 'BRAND (Thương hiệu)',
 };
 
-export default function BrandRules() {
+export default function BrandRules({ currentUser = null }) {
   const [activeRuleId, setActiveRuleId] = useState(1);
   const [savedSuccess, setSavedSuccess] = useState(false);
   const [showAddModal, setShowAddModal] = useState(false);
   const [newRuleName, setNewRuleName] = useState('');
   const [newRuleDesc, setNewRuleDesc] = useState('');
-  const [activeMainTab, setActiveMainTab] = useState('config'); // 'config' | 'compliance-rules'
+  const [activeMainTab, setActiveMainTab] = useState('config'); // 'config' | 'compliance-rules' | 'brand-memory'
+
+  // Phase 3C: Brand Memory UI state
+  const [memories, setMemories] = useState([]);
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [memorySearch, setMemorySearch] = useState('');
+  const [memoryTypeFilter, setMemoryTypeFilter] = useState('all');
+  const [memoryChannelFilter, setMemoryChannelFilter] = useState('all');
+  const [memoryNotice, setMemoryNotice] = useState(null);
+
+  const loadBrandMemories = async (override = {}) => {
+    setMemoryLoading(true);
+    setMemoryNotice(null);
+    const data = await fetchBrandMemory('default', {
+      q: override.q !== undefined ? override.q : memorySearch,
+      memory_type: override.memory_type !== undefined ? override.memory_type : memoryTypeFilter,
+      channel: override.channel !== undefined ? override.channel : memoryChannelFilter,
+      top_k: 50,
+    });
+    setMemories(Array.isArray(data) ? data : []);
+    setMemoryLoading(false);
+  };
+
+  useEffect(() => {
+    if (activeMainTab === 'brand-memory') {
+      loadBrandMemories();
+    }
+  }, [activeMainTab]);
+
+  const handleDeleteMemory = async (memId) => {
+    if (!window.confirm(`Xác nhận xóa mẫu Brand Memory #${memId}?`)) return;
+    const role = currentUser?.role || '';
+    const res = await deleteBrandMemory(memId, role);
+    if (res?.error) {
+      setMemoryNotice({ type: 'error', text: res.detail || 'Bạn không có quyền xóa mẫu Brand Memory.' });
+      return;
+    }
+    setMemories(prev => prev.filter(m => m.id !== memId));
+    setMemoryNotice({ type: 'success', text: `Đã xóa mẫu Brand Memory #${memId}.` });
+  };
 
   // Default rich rule sets matching user's HTML specification
   const [ruleSets, setRuleSets] = useState([
@@ -73,9 +114,9 @@ export default function BrandRules() {
         { word: 'trị dứt điểm', suggest: 'làm dịu chuyên sâu' }
       ],
       mandatory_list: [
-        { word: 'PureGlow', type: 'Brand' },
-        { word: 'Serum B5', type: 'Hoạt chất' },
-        { word: 'Phục hồi da', type: 'Công dụng' }
+        { word: 'Chính hãng', type: 'Cam kết' },
+        { word: 'Thông số công bố', type: 'Minh bạch' },
+        { word: 'Hỗ trợ cải thiện', type: 'Công dụng' }
       ],
       tone_of_voice: 'expert-friendly',
       compliance_threshold: 88
@@ -97,7 +138,6 @@ export default function BrandRules() {
         { word: 'cam kết 100%', suggest: 'được kiểm nghiệm da liễu' }
       ],
       mandatory_list: [
-        { word: 'PureGlow', type: 'Brand' },
         { word: 'Đã kiểm nghiệm da liễu', type: 'Chứng nhận' }
       ],
       tone_of_voice: 'clinical',
@@ -110,16 +150,16 @@ export default function BrandRules() {
   const [replacementInput, setReplacementInput] = useState('');
   const [mandatoryInput, setMandatoryInput] = useState('');
 
-  // Live Tester State
-  const [complianceText, setComplianceText] = useState('Serum PureGlow cam kết 100% trị dứt điểm kích ứng da chỉ sau 7 ngày!');
+  // Live Tester State (khởi tạo rỗng trung thực, không hardcode tên thương hiệu cố định)
+  const [complianceText, setComplianceText] = useState('');
   const [scanResult, setScanResult] = useState({
-    scanned: true,
-    score: 54,
-    passed: false,
-    violations: ['cam kết 100%', 'trị dứt điểm'],
-    matchedMandatory: ['PureGlow'],
-    missingMandatory: ['Serum B5', 'Phục hồi da'],
-    rewrite: 'PureGlow Serum B5 hỗ trợ làm dịu kích ứng và phục hồi da hiệu quả, cảm nhận làn da khỏe hơn sau 7 ngày sử dụng.'
+    scanned: false,
+    score: null,
+    passed: true,
+    violations: [],
+    matchedMandatory: [],
+    missingMandatory: [],
+    rewrite: ''
   });
 
   // Selected Rule helper
@@ -213,7 +253,7 @@ export default function BrandRules() {
       missingMandatory,
       rewrite: rewritten !== textToScan 
         ? rewritten 
-        : 'PureGlow Serum B5 hỗ trợ làm dịu kích ứng và phục hồi da hiệu quả, cảm nhận làn da khỏe hơn sau 7 ngày sử dụng.'
+        : 'Nội dung hiện tại đã tránh được các cụm từ cấm chính trong bộ quy tắc đang chọn.'
     });
   };
 
@@ -359,7 +399,7 @@ export default function BrandRules() {
         { word: 'trị dứt điểm', suggest: 'hỗ trợ cải thiện' }
       ],
       mandatory_list: [
-        { word: 'PureGlow', type: 'Brand' }
+        { word: 'Chính hãng', type: 'Cam kết' }
       ],
       tone_of_voice: 'expert-friendly',
       compliance_threshold: 88
@@ -374,7 +414,7 @@ export default function BrandRules() {
     await createBrandRuleApi({
       rule_name: newRule.name,
       forbidden_words: 'cam kết 100%, trị dứt điểm',
-      mandatory_keywords: 'PureGlow',
+      mandatory_keywords: 'Chính hãng',
       tone_of_voice: 'Chuyên gia & Thân thiện'
     });
   };
@@ -558,6 +598,12 @@ export default function BrandRules() {
               onClick={() => setActiveMainTab('compliance-rules')}
             >
               🛡️ Quy tắc tuân thủ
+            </button>
+            <button
+              className={`main-tab-btn ${activeMainTab === 'brand-memory' ? 'main-tab-active' : ''}`}
+              onClick={() => setActiveMainTab('brand-memory')}
+            >
+              🧠 Brand Memory (AI đã học)
             </button>
           </div>
 
@@ -789,7 +835,7 @@ export default function BrandRules() {
                   className="btn-chip" 
                   id="loadViolationSample"
                   onClick={() => {
-                    const sample = 'Serum PureGlow cam kết 100% trị dứt điểm kích ứng da chỉ sau 7 ngày!';
+                    const sample = 'Sản phẩm cam kết 100% trị dứt điểm và hiệu quả số 1 thị trường chỉ sau 24h!';
                     setComplianceText(sample);
                     runComplianceScan(sample);
                   }}
@@ -801,7 +847,7 @@ export default function BrandRules() {
                   className="btn-chip" 
                   id="loadStandardSample"
                   onClick={() => {
-                    const sample = 'PureGlow Serum B5 giúp cấp ẩm sâu, làm dịu nhanh và hỗ trợ phục hồi da nhạy cảm chỉ sau 7 ngày.';
+                    const sample = 'Sản phẩm chính hãng giúp hỗ trợ cải thiện rõ rệt theo đúng thông số công bố sau 4 tuần sử dụng.';
                     setComplianceText(sample);
                     runComplianceScan(sample);
                   }}
@@ -997,6 +1043,121 @@ export default function BrandRules() {
                   </div>
                 </div>
               ))}
+            </section>
+          )}
+
+          {/* PHASE 3C: BRAND MEMORY UI TAB */}
+          {activeMainTab === 'brand-memory' && (
+            <section className="panel compliance-rules-panel" style={{ padding: '20px' }}>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 mb-4">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">🧠 Brand Memory — Các mẫu AI đã học (Dynamic Few-Shot RAG)</h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Xem, tìm kiếm và gỡ bỏ các mẫu nội dung AI học từ chỉnh sửa của người dùng hoặc bài hiệu suất cao.
+                    Quyền xóa yêu cầu vai trò Admin / Marketing Lead / Reviewer (hiện tại: <strong>{currentUser?.role || 'Chưa xác định'}</strong>).
+                  </p>
+                </div>
+                <span className="text-xs font-mono font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 px-2.5 py-1 rounded-full self-start">
+                  {memories.length} mẫu đã lưu
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 mb-4">
+                <input
+                  type="text"
+                  value={memorySearch}
+                  onChange={(e) => setMemorySearch(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && loadBrandMemories()}
+                  placeholder="Tìm kiếm từ khóa trong nội dung hoặc ghi chú..."
+                  className="flex-1 min-w-[220px] px-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-indigo-500 bg-white"
+                />
+                <select
+                  value={memoryTypeFilter}
+                  onChange={(e) => { setMemoryTypeFilter(e.target.value); loadBrandMemories({ memory_type: e.target.value }); }}
+                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-700"
+                >
+                  <option value="all">Tất cả loại</option>
+                  <option value="human_edit">Chỉnh sửa người dùng (human_edit)</option>
+                  <option value="top_performing">Bài hiệu suất cao (top_performing)</option>
+                </select>
+                <select
+                  value={memoryChannelFilter}
+                  onChange={(e) => { setMemoryChannelFilter(e.target.value); loadBrandMemories({ channel: e.target.value }); }}
+                  className="px-2.5 py-1.5 text-xs border border-slate-200 rounded-lg bg-white text-slate-700"
+                >
+                  <option value="all">Tất cả kênh</option>
+                  <option value="Facebook">Facebook</option>
+                  <option value="TikTok">TikTok</option>
+                  <option value="Instagram">Instagram</option>
+                  <option value="YouTube">YouTube</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={() => loadBrandMemories()}
+                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition cursor-pointer"
+                >
+                  Tìm kiếm
+                </button>
+              </div>
+
+              {memoryNotice && (
+                <div className={`mb-3 px-3 py-2 rounded-lg text-xs font-semibold border ${
+                  memoryNotice.type === 'error'
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                }`}>
+                  {memoryNotice.text}
+                </div>
+              )}
+
+              {memoryLoading ? (
+                <div className="py-10 text-center text-xs text-slate-500">Đang tải danh sách Brand Memory...</div>
+              ) : memories.length === 0 ? (
+                <div className="py-10 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200 text-xs text-slate-500">
+                  Chưa có mẫu Brand Memory nào khớp với bộ lọc hiện tại. Khi người dùng chỉnh sửa/phê duyệt bài trong Studio hoặc đồng bộ bài hiệu suất cao, hệ thống sẽ tự động ghi nhận tại đây.
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {memories.map((mem) => (
+                    <div key={mem.id} className="bg-white border border-slate-200 rounded-xl p-3.5 space-y-2 shadow-2xs">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <div className="flex items-center gap-2 text-[11px]">
+                          <span className="font-mono font-bold text-slate-500">#{mem.id}</span>
+                          <span className={`px-2 py-0.5 rounded-full font-semibold ${
+                            mem.memory_type === 'human_edit'
+                              ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                          }`}>
+                            {mem.memory_type || 'human_edit'}
+                          </span>
+                          {mem.channel && (
+                            <span className="px-2 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">{mem.channel}</span>
+                          )}
+                          {mem.performance_score != null && (
+                            <span className="font-mono text-slate-500">Score: {mem.performance_score}</span>
+                          )}
+                          <span className="text-slate-400 font-mono">{(mem.created_at || '').slice(0, 19)}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteMemory(mem.id)}
+                          className="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-semibold transition cursor-pointer"
+                        >
+                          Xóa mẫu
+                        </button>
+                      </div>
+                      {mem.feedback_note && (
+                        <div className="text-xs text-amber-800 bg-amber-50 border border-amber-100 rounded-lg px-2.5 py-1.5">
+                          <strong>Ghi chú bài học:</strong> {mem.feedback_note}
+                        </div>
+                      )}
+                      <div className="text-xs text-slate-700 whitespace-pre-line bg-slate-50 rounded-lg p-2.5 border border-slate-100 leading-relaxed">
+                        {mem.improved_text || mem.original_text || '(Không có nội dung văn bản)'}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </section>
           )}
 

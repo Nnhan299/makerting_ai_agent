@@ -5,28 +5,32 @@ import { loginApi } from '../api';
 export default function Login({ onLoginSuccess }) {
   const [lang, setLang] = useState('VI');
   const [showPassword, setShowPassword] = useState(false);
-  const [username, setUsername] = useState('nhan');
-  const [password, setPassword] = useState('nhan1903');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [rememberMe, setRememberMe] = useState(true);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   const handleLogin = async (e) => {
     if (e) e.preventDefault();
+    if (!username.trim() || !password) {
+      setErrorMsg('Vui lòng nhập đầy đủ tên đăng nhập và mật khẩu.');
+      return;
+    }
     setLoading(true);
     setErrorMsg('');
     try {
-      const res = await loginApi(username, password);
-      if (res && res.user) {
+      const res = await loginApi(username.trim(), password, rememberMe);
+      if (res && res.user && res.token) {
+        localStorage.setItem('aura_token', res.token);
         if (rememberMe) {
           localStorage.setItem('aura_active_user', JSON.stringify(res.user));
-          localStorage.setItem('aura_token', res.token || 'demo_token');
         }
         if (onLoginSuccess) {
           onLoginSuccess(res.user);
         }
       } else {
-        throw new Error('Dữ liệu xác thực không hợp lệ');
+        throw new Error('Dữ liệu xác thực JWT không hợp lệ từ máy chủ.');
       }
     } catch (err) {
       console.error('Login error:', err);
@@ -36,41 +40,11 @@ export default function Login({ onLoginSuccess }) {
     }
   };
 
-  const handleQuickLogin = async (userType) => {
-    let u = 'nhan';
-    let p = 'nhan1903';
-    if (userType === 'admin') {
-      u = 'admin';
-      p = 'admin123';
-    } else if (userType === 'creator') {
-      u = 'creator';
-      p = 'creator123';
-    }
-    setUsername(u);
-    setPassword(p);
-    setLoading(true);
-    setErrorMsg('');
-    try {
-      const res = await loginApi(u, p);
-      if (res && res.user) {
-        localStorage.setItem('aura_active_user', JSON.stringify(res.user));
-        localStorage.setItem('aura_token', res.token || 'demo_token');
-        if (onLoginSuccess) {
-          onLoginSuccess(res.user);
-        }
-      }
-    } catch (err) {
-      // Local fallback in case server temporarily unreachable
-      const fallbackUser = userType === 'admin' 
-        ? { id: 1, username: 'admin', name: 'Quản trị viên Hệ thống', initials: 'QT', role: 'Admin', email: 'admin@marketing.ai' }
-        : userType === 'creator'
-        ? { id: 3, username: 'creator', name: 'Trần Thị Mai (Creator)', initials: 'TT', role: 'Content Creator', email: 'mai.tran@marketing.ai' }
-        : { id: 2, username: 'nhan', name: 'Nguyễn Hoàng Nhân (Lead)', initials: 'NH', role: 'Marketing Lead', email: 'nhan@marketing.ai' };
-      localStorage.setItem('aura_active_user', JSON.stringify(fallbackUser));
-      if (onLoginSuccess) onLoginSuccess(fallbackUser);
-    } finally {
-      setLoading(false);
-    }
+  const handleFillUsernameOnly = (userType) => {
+    const presetUser = userType === 'admin' ? 'admin' : userType === 'creator' ? 'creator' : 'nhan';
+    setUsername(presetUser);
+    setPassword('');
+    setErrorMsg('Đã điền tên tài khoản. Vui lòng nhập mật khẩu thật để xác thực JWT.');
   };
 
   return (
@@ -305,7 +279,7 @@ export default function Login({ onLoginSuccess }) {
                     <label htmlFor="workPassword" className="field-label">
                       Mật khẩu <span className="req">*</span>
                     </label>
-                    <a href="#forgot-password" onClick={(e) => { e.preventDefault(); alert('Vui lòng liên hệ Admin hệ thống hoặc dùng chức năng Demo 1-Click.'); }} className="forgot-link">
+                    <a href="#forgot-password" onClick={(e) => { e.preventDefault(); alert('Vui lòng liên hệ Quản trị viên (Admin) hệ thống để đặt lại mật khẩu.'); }} className="forgot-link">
                       Quên mật khẩu?
                     </a>
                   </div>
@@ -377,31 +351,31 @@ export default function Login({ onLoginSuccess }) {
                 </button>
               </form>
 
-              {/* Quick Demo 1-Click for Evaluators */}
+              {/* Quick Username Helper (Không nhúng mật khẩu hardcode ở Frontend) */}
               <div className="demo-bar">
-                <div className="demo-title">⚡ Đăng nhập nhanh để trải nghiệm (1-Click)</div>
+                <div className="demo-title">🔑 Chọn nhanh tên tài khoản (yêu cầu nhập mật khẩu thật)</div>
                 <div className="demo-grid">
                   <button 
                     type="button" 
-                    onClick={() => handleQuickLogin('admin')} 
+                    onClick={() => handleFillUsernameOnly('admin')} 
                     className="btn-demo btn-demo-admin"
-                    title="Tài khoản Quản trị viên cao cấp"
+                    title="Điền username Admin"
                   >
                     👑 Admin
                   </button>
                   <button 
                     type="button" 
-                    onClick={() => handleQuickLogin('lead')} 
+                    onClick={() => handleFillUsernameOnly('lead')} 
                     className="btn-demo btn-demo-lead"
-                    title="Tài khoản Marketing Lead (Nguyễn Hoàng Nhân)"
+                    title="Điền username Marketing Lead"
                   >
                     🎯 Lead
                   </button>
                   <button 
                     type="button" 
-                    onClick={() => handleQuickLogin('creator')} 
+                    onClick={() => handleFillUsernameOnly('creator')} 
                     className="btn-demo btn-demo-creator"
-                    title="Tài khoản Content Creator (Trần Thị Mai)"
+                    title="Điền username Content Creator"
                   >
                     ✍️ Creator
                   </button>
@@ -410,15 +384,16 @@ export default function Login({ onLoginSuccess }) {
 
               {/* Enterprise SSO Divider */}
               <div className="sso-divider">
-                <span>HOẶC KẾT NỐI SSO DOANH NGHIỆP</span>
+                <span>SSO DOANH NGHIỆP (CHƯA CẤU HÌNH OAUTH2)</span>
               </div>
 
-              {/* SSO Buttons */}
+              {/* SSO Buttons (Vô hiệu hóa trung thực khi chưa cấu hình OAuth2) */}
               <div className="sso-grid">
                 <button 
                   type="button" 
-                  onClick={() => handleQuickLogin('lead')}
-                  className="btn-sso"
+                  disabled
+                  title="Chưa cấu hình Google OAuth2 SSO — vui lòng đăng nhập bằng tài khoản cục bộ"
+                  className="btn-sso opacity-50 cursor-not-allowed"
                 >
                   <svg width="16" height="16" viewBox="0 0 24 24">
                     <path fill="#EA4335" d="M12 5c1.6 0 3 .6 4.1 1.7l3.1-3.1C17.3 1.8 14.8 1 12 1 7.4 1 3.5 3.6 1.6 7.4l3.7 2.8C6.2 7.2 8.9 5 12 5z"/>
@@ -426,13 +401,14 @@ export default function Login({ onLoginSuccess }) {
                     <path fill="#FBBC05" d="M5.3 14.8c-.2-.8-.4-1.8-.4-2.8s.2-2 .4-2.8L1.6 6.4C.6 8.4 0 10.6 0 12s.6 3.6 1.6 5.6l3.7-2.8z"/>
                     <path fill="#34A853" d="M12 23c3.2 0 6-1.1 8-3l-3.7-2.9c-1.1.7-2.5 1.2-4.3 1.2-3.1 0-5.8-2.1-6.7-5l-3.7 2.8C3.5 20.4 7.4 23 12 23z"/>
                   </svg>
-                  <span>Google Workspace</span>
+                  <span>Google Workspace (Chưa bật)</span>
                 </button>
 
                 <button 
                   type="button" 
-                  onClick={() => handleQuickLogin('admin')}
-                  className="btn-sso"
+                  disabled
+                  title="Chưa cấu hình Azure AD SSO — vui lòng đăng nhập bằng tài khoản cục bộ"
+                  className="btn-sso opacity-50 cursor-not-allowed"
                 >
                   <svg width="16" height="16" viewBox="0 0 23 23">
                     <path fill="#f35325" d="M1 1h10v10H1z"/>
@@ -440,7 +416,7 @@ export default function Login({ onLoginSuccess }) {
                     <path fill="#05a6f0" d="M1 12h10v10H1z"/>
                     <path fill="#ffba08" d="M12 12h10v10H12z"/>
                   </svg>
-                  <span>Microsoft Azure AD</span>
+                  <span>Azure AD (Chưa bật)</span>
                 </button>
               </div>
             </div>
