@@ -144,28 +144,63 @@ LEGAL_RULES = [
         "article_code": "Điều 19",
         "category": "Yêu cầu về nội dung quảng cáo",
         "content": "Nội dung quảng cáo phải bảo đảm trung thực, chính xác, rõ ràng; không gây thiệt hại cho người sản xuất, kinh doanh và người tiếp nhận quảng cáo. Tài liệu chứng minh chất lượng phải có sẵn khi cơ quan chức năng yêu cầu."
+    },
+    {
+        "source_name": "Luật Quảng cáo sửa đổi 75/2025/QH15",
+        "article_code": "Điều 15a Khoản 1-2 (Hiệu lực 01/01/2026)",
+        "category": "Trách nhiệm KOL/KOC & Người chuyển tải quảng cáo",
+        "content": "Người chuyển tải sản phẩm quảng cáo (KOL, KOC, người có ảnh hưởng, reviewer, streamer) có nghĩa vụ xác minh độ tin cậy của người quảng cáo và kiểm tra tài liệu hợp pháp về sản phẩm, hàng hóa, dịch vụ trước khi quảng cáo; chịu trách nhiệm pháp lý liên đới nếu giới thiệu sai sự thật về công dụng, chất lượng sản phẩm."
+    },
+    {
+        "source_name": "Luật Quảng cáo sửa đổi 75/2025/QH15",
+        "article_code": "Điều 15a Khoản 3 (Hiệu lực 01/01/2026)",
+        "category": "Trải nghiệm thực tế & Gắn nhãn tài trợ KOL/KOC",
+        "content": "Người có ảnh hưởng khi chuyển tải sản phẩm quảng cáo không được giới thiệu sản phẩm nếu chưa sử dụng hoặc chưa hiểu rõ về sản phẩm; bắt buộc phải thông báo rõ ràng, công khai về việc nội dung là quảng cáo hoặc được tài trợ (nhãn #QuảngCáo, Được tài trợ, #Ad) trước và trong khi thực hiện."
+    },
+    {
+        "source_name": "Luật Quảng cáo sửa đổi 75/2025/QH15",
+        "article_code": "Điều 23 (Sửa đổi 2025)",
+        "category": "Quảng cáo trên mạng & Mạng xã hội",
+        "content": "Hoạt động quảng cáo trên mạng bao gồm báo điện tử, trang thông tin điện tử, mạng xã hội, ứng dụng trực tuyến và nền tảng số phải có dấu hiệu nhận diện rõ ràng bằng chữ số, chữ viết, ký hiệu hoặc hình ảnh phân biệt nội dung quảng cáo với nội dung thông thường; phải lưu giữ hồ sơ xác minh nội dung quảng cáo."
+    },
+    {
+        "source_name": "Nghị định 342/2025/NĐ-CP",
+        "article_code": "Điều 17 (Hiệu lực 15/02/2026)",
+        "category": "Thời gian chờ tắt quảng cáo mạng & Trải nghiệm người dùng",
+        "content": "Quảng cáo không ở vùng cố định trên mạng (video, pop-up, chuyển cảnh) phải thiết kế biểu tượng và tính năng cho phép người dùng tắt quảng cáo dễ dàng; thời gian chờ tắt quảng cáo tối đa không vượt quá 05 giây đối với quảng cáo hình ảnh chuyển động/video theo quy định chi tiết hướng dẫn Luật Quảng cáo sửa đổi."
+    },
+    {
+        "source_name": "Nghị định 342/2025/NĐ-CP",
+        "article_code": "Điều 19 (Hiệu lực 15/02/2026)",
+        "category": "Cơ chế ngăn chặn & Gỡ bỏ quảng cáo vi phạm trên mạng",
+        "content": "Người kinh doanh dịch vụ quảng cáo, người phát hành và nền tảng số phải có cơ chế tiếp nhận báo cáo và thực hiện ngăn chặn, gỡ bỏ nội dung quảng cáo vi phạm pháp luật theo yêu cầu của cơ quan nhà nước có thẩm quyền đúng thời hạn; không đặt quảng cáo vào nội dung vi phạm pháp luật."
     }
 ]
 
 
 def seed_legal_knowledge_base():
-    """Nạp danh sách điều khoản luật vào legal_knowledge_chunks."""
+    """Nạp bổ sung (idempotent) các điều khoản luật còn thiếu vào legal_knowledge_chunks."""
     conn = get_connection()
     cursor = conn.cursor()
+    existing_keys = set()
     try:
-        # Kiểm tra số lượng bản ghi hiện có
-        cursor.execute("SELECT COUNT(*) as cnt FROM legal_knowledge_chunks")
-        row = cursor.fetchone()
-        cnt = list(row.values())[0] if isinstance(row, dict) else (row[0] if row else 0)
-        if cnt >= len(LEGAL_RULES):
-            print(f"[INFO] Bang legal_knowledge_chunks da co san {cnt} dieu khoan. Khong can nap them.")
-            return cnt
+        cursor.execute("SELECT source_name, article_code FROM legal_knowledge_chunks")
+        for r in cursor.fetchall():
+            if isinstance(r, dict):
+                existing_keys.add((str(r.get("source_name") or ""), str(r.get("article_code") or "")))
+            else:
+                existing_keys.add((str(r[0] or ""), str(r[1] or "")))
     finally:
         conn.close()
 
-    print(f"[*] Bat dau nap {len(LEGAL_RULES)} dieu khoan phap ly & chinh sach vao legal_knowledge_chunks...")
+    missing = [r for r in LEGAL_RULES if (r["source_name"], r["article_code"]) not in existing_keys]
+    if not missing:
+        print(f"[INFO] Bang legal_knowledge_chunks da co du {len(existing_keys)} dieu khoan (bao gom Luat 75/2025 & ND 342/2025).")
+        return len(existing_keys)
+
+    print(f"[*] Bat dau nap bo sung {len(missing)}/{len(LEGAL_RULES)} dieu khoan phap ly vao legal_knowledge_chunks...")
     added = 0
-    for idx, rule in enumerate(LEGAL_RULES, 1):
+    for idx, rule in enumerate(missing, 1):
         try:
             save_legal_chunk(
                 source_name=rule["source_name"],
@@ -174,11 +209,11 @@ def seed_legal_knowledge_base():
                 content=rule["content"]
             )
             added += 1
-            print(f"  [+] ({idx}/{len(LEGAL_RULES)}) Da nap: [{rule['article_code']}] {rule['source_name']}")
+            print(f"  [+] ({idx}/{len(missing)}) Da nap: [{rule['article_code']}] {rule['source_name']}")
         except Exception as e:
             print(f"  [-] Loi khi nap {rule['article_code']}: {e}")
 
-    print(f"[OK] Da nap thanh cong {added}/{len(LEGAL_RULES)} dieu khoan phap ly vao vector database.")
+    print(f"[OK] Da nap thanh cong {added}/{len(missing)} dieu khoan phap ly moi vao vector database.")
     return added
 
 

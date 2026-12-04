@@ -13,18 +13,47 @@ import logging
 from typing import Dict, Any, Optional
 import httpx
 from dotenv import load_dotenv
+from services.publishers.website_publisher import detect_media_mime
 
 load_dotenv()
 logger = logging.getLogger("FacebookPublisher")
 
 FB_API_BASE = "https://graph.facebook.com/v20.0"
-FB_PAGE_ID = os.getenv("FB_PAGE_ID", "")
-FB_PAGE_ACCESS_TOKEN = os.getenv("FB_PAGE_ACCESS_TOKEN", "")
 
 
-def is_facebook_configured() -> bool:
-    """Kiểm tra cấu hình Meta Graph API."""
-    return bool(FB_PAGE_ID and FB_PAGE_ACCESS_TOKEN and not FB_PAGE_ACCESS_TOKEN.startswith("["))
+def _get_fb_creds(page_id: Optional[str] = None, access_token: Optional[str] = None):
+    pid = (page_id or os.getenv("FB_PAGE_ID", "")).strip()
+    tok = (access_token or os.getenv("FB_PAGE_ACCESS_TOKEN", "")).strip()
+    return pid, tok
+
+
+def is_facebook_configured(page_id: Optional[str] = None, access_token: Optional[str] = None) -> bool:
+    """Kiểm tra cấu hình Meta Graph API (đọc động từ env để nhận thay đổi từ AdminPortal ngay)."""
+    pid, tok = _get_fb_creds(page_id, access_token)
+    return bool(pid and tok and not tok.startswith("[") and not tok.startswith("your_"))
+
+
+def test_facebook_connection(page_id: Optional[str] = None, access_token: Optional[str] = None) -> Dict[str, Any]:
+    """Kiểm tra kết nối thật tới Meta Graph API và lấy tên Fanpage."""
+    pid, tok = _get_fb_creds(page_id, access_token)
+    if not is_facebook_configured(pid, tok):
+        return {"ok": False, "channel": "facebook_page", "message": "Chưa cấu hình FB_PAGE_ID hoặc FB_PAGE_ACCESS_TOKEN."}
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            r = client.get(f"{FB_API_BASE}/{pid}", params={"fields": "id,name,fan_count", "access_token": tok})
+        data = r.json()
+        if r.status_code == 200 and "id" in data:
+            return {
+                "ok": True,
+                "channel": "facebook_page",
+                "target_name": data.get("name") or pid,
+                "fan_count": data.get("fan_count"),
+                "message": f"Kết nối Fanpage '{data.get('name', pid)}' thành công (ID: {data.get('id')}).",
+            }
+        err = (data.get("error") or {}).get("message", r.text[:200])
+        return {"ok": False, "channel": "facebook_page", "http_status": r.status_code, "message": f"Meta Graph API từ chối: {err}"}
+    except Exception as exc:
+        return {"ok": False, "channel": "facebook_page", "message": f"Lỗi kết nối Meta API: {exc}"}
 
 
 def publish_text_or_photo(
@@ -36,11 +65,10 @@ def publish_text_or_photo(
     """
     Đăng bài viết hoặc ảnh lên Fanpage qua Meta Graph API.
     """
-    pid = page_id or FB_PAGE_ID
-    token = access_token or FB_PAGE_ACCESS_TOKEN
+    pid, token = _get_fb_creds(page_id, access_token)
 
     # Chế độ chạy thử / Mock khi chưa có token thật
-    if not pid or not token or os.getenv("TESTING") == "1" or token.startswith("["):
+    if not pid or not token or os.getenv("TESTING") == "1" or token.startswith("[") or token.startswith("your_"):
         mock_id = f"fb_post_{int(time.time())}_{abs(hash(message)) % 10000}"
         logger.info(f"[SIMULATED] Xuất bản Facebook thành công: ID={mock_id}")
         return {
@@ -54,10 +82,11 @@ def publish_text_or_photo(
     try:
         with httpx.Client(timeout=30.0) as client:
             if image_path and os.path.exists(image_path):
-                # Đăng bài kèm ảnh qua endpoint /{page-id}/photos
+                # Đăng bài kèm ảnh qua endpoint /{page-id}/photos (nhận diện MIME thật PNG/JPG/WEBP)
                 url = f"{FB_API_BASE}/{pid}/photos"
+                img_mime = detect_media_mime(image_path)
                 with open(image_path, "rb") as f:
-                    files = {"source": (os.path.basename(image_path), f, "image/jpeg")}
+                    files = {"source": (os.path.basename(image_path), f, img_mime)}
                     data = {"caption": message, "access_token": token}
                     resp = client.post(url, data=data, files=files)
             else:
@@ -99,10 +128,9 @@ def publish_reel(
     Xuất bản video dọc 9:16 lên Facebook Reels.
     Quy trình: 1. Khởi tạo session upload -> 2. Tải video lên -> 3. Công bố bài đăng.
     """
-    pid = page_id or FB_PAGE_ID
-    token = access_token or FB_PAGE_ACCESS_TOKEN
+    pid, token = _get_fb_creds(page_id, access_token)
 
-    if not pid or not token or os.getenv("TESTING") == "1" or token.startswith("["):
+    if not pid or not token or os.getenv("TESTING") == "1" or token.startswith("[") or token.startswith("your_"):
         mock_id = f"fb_reel_{int(time.time())}"
         logger.info(f"[SIMULATED] Xuất bản Facebook Reel thành công: ID={mock_id}")
         return {
@@ -167,7 +195,7 @@ def fetch_post_metrics(
     """
     Lấy chỉ số tương tác thật (likes, comments, shares) từ Facebook Graph API.
     """
-    token = access_token or FB_PAGE_ACCESS_TOKEN
+    _, token = _get_fb_creds(access_token=access_token)
 
     # Giả lập chỉ số thực tế nếu là mock id hoặc chưa cấu hình
     if not token or external_post_id.startswith("fb_post_") or external_post_id.startswith("fb_reel_") or token.startswith("["):

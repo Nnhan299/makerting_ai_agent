@@ -46,8 +46,9 @@ def get_jwt_secret() -> str:
     if _CACHED_SECRET:
         return _CACHED_SECRET
 
-    # Lưu khóa tự sinh trong data/.jwt_secret để giữ phiên ổn định giữa các lần restart local
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Lưu khóa tự sinh trong data/.jwt_secret (ưu tiên AURAAI_DATA_DIR khi chạy bản Desktop đóng gói)
+    data_dir = (os.getenv("AURAAI_DATA_DIR") or "").strip()
+    base_dir = data_dir if data_dir else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     secret_file = os.path.join(base_dir, "data", ".jwt_secret")
     try:
         if os.path.exists(secret_file):

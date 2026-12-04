@@ -15,13 +15,42 @@ from dotenv import load_dotenv
 load_dotenv()
 logger = logging.getLogger("YouTubePublisher")
 
-YT_CLIENT_SECRETS_FILE = os.getenv("YT_CLIENT_SECRETS_FILE", "credentials/youtube_client_secrets.json")
-YT_TOKEN_FILE = os.getenv("YT_TOKEN_FILE", "credentials/youtube_token.json")
+def _get_yt_paths():
+    return (
+        os.getenv("YT_CLIENT_SECRETS_FILE", "credentials/youtube_client_secrets.json"),
+        os.getenv("YT_TOKEN_FILE", "credentials/youtube_token.json"),
+    )
 
 
 def is_youtube_configured() -> bool:
     """Kiểm tra file thông tin xác thực Google OAuth2."""
-    return os.path.exists(YT_TOKEN_FILE) or os.path.exists(YT_CLIENT_SECRETS_FILE)
+    sec, tok = _get_yt_paths()
+    return os.path.exists(tok) or os.path.exists(sec)
+
+
+def test_youtube_connection() -> Dict[str, Any]:
+    """Kiểm tra token OAuth2 YouTube Data API v3 và lấy tên kênh thật."""
+    sec, tok = _get_yt_paths()
+    if not os.path.exists(tok):
+        return {
+            "ok": False,
+            "channel": "youtube_shorts",
+            "message": f"Chưa có tệp token OAuth2 ({tok}). Hãy chạy `py -3.11 scripts/auth_youtube.py` để cấp quyền YouTube.",
+        }
+    try:
+        from googleapiclient.discovery import build
+        from google.oauth2.credentials import Credentials
+
+        creds = Credentials.from_authorized_user_file(tok)
+        youtube = build("youtube", "v3", credentials=creds)
+        res = youtube.channels().list(part="snippet", mine=True).execute()
+        items = res.get("items") or []
+        if items:
+            ch_title = (items[0].get("snippet") or {}).get("title") or "YouTube Channel"
+            return {"ok": True, "channel": "youtube_shorts", "target_name": ch_title, "message": f"Kết nối kênh YouTube '{ch_title}' thành công."}
+        return {"ok": False, "channel": "youtube_shorts", "message": "Token hợp lệ nhưng tài khoản Google chưa có kênh YouTube."}
+    except Exception as exc:
+        return {"ok": False, "channel": "youtube_shorts", "message": f"Lỗi xác thực YouTube OAuth2: {exc}"}
 
 
 def upload_short(
@@ -60,7 +89,8 @@ def upload_short(
         from googleapiclient.http import MediaFileUpload
         from google.oauth2.credentials import Credentials
 
-        creds = Credentials.from_authorized_user_file(YT_TOKEN_FILE)
+        _, yt_tok = _get_yt_paths()
+        creds = Credentials.from_authorized_user_file(yt_tok)
         youtube = build("youtube", "v3", credentials=creds)
 
         body = {
@@ -112,7 +142,8 @@ def fetch_video_metrics(video_id: str) -> Dict[str, Any]:
         from googleapiclient.discovery import build
         from google.oauth2.credentials import Credentials
 
-        creds = Credentials.from_authorized_user_file(YT_TOKEN_FILE)
+        _, yt_tok = _get_yt_paths()
+        creds = Credentials.from_authorized_user_file(yt_tok)
         youtube = build("youtube", "v3", credentials=creds)
 
         req = youtube.videos().list(part="statistics", id=video_id)

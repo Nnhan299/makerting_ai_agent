@@ -70,3 +70,15 @@ frontend/dist/
 
 # Local JWT secret key
 data/.jwt_secret
+
+# Desktop packaging (PyInstaller & Inno Setup outputs)
+build/
+dist/
+*.spec
+packaging/Output/
+packaging/*.ico
+
+# Local runtime logs, debug screenshots & IDE design config
+auraai_desktop.log
+screenshot/
+.impeccable/

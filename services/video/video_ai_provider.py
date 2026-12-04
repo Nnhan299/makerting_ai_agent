@@ -128,10 +128,10 @@ class BaseVideoProvider(ABC):
 
 
 class RunwayVideoProvider(BaseVideoProvider):
-    """Runway Developer API (Gen-3 Alpha Turbo) — POST /v1/tasks + Polling + DELETE cancel."""
+    """Runway Developer API (Gen-4 Turbo / Gen-3 Alpha Turbo) — POST /v1/tasks + Polling + DELETE cancel."""
 
     provider_id = "runway"
-    display_name = "Runway Gen-3 Alpha Turbo"
+    display_name = "Runway Gen-4 Turbo"
     supported_durations = [5, 10]
     supported_aspect_ratios = ["9:16", "16:9"]
     cost_per_sec_usd = 0.05
@@ -146,7 +146,7 @@ class RunwayVideoProvider(BaseVideoProvider):
     def get_status(self) -> Dict[str, Any]:
         st = super().get_status()
         st["env_var"] = "RUNWAY_API_KEY"
-        st["model"] = os.getenv("RUNWAY_MODEL", "gen3a_turbo")
+        st["model"] = os.getenv("RUNWAY_MODEL", "gen4_turbo")
         st["note"] = "Sẵn sàng tạo clip image-to-video / text-to-video (~$0.05/giây)." if st["configured"] else "Chưa cấu hình RUNWAY_API_KEY trong .env."
         return st
 
@@ -183,7 +183,7 @@ class RunwayVideoProvider(BaseVideoProvider):
         else:
             ratio_str = ratio_map[aspect_ratio]
 
-        model = os.getenv("RUNWAY_MODEL", "gen3a_turbo")
+        model = os.getenv("RUNWAY_MODEL", "gen4_turbo")
         headers = {
             "Authorization": f"Bearer {key}",
             "X-Runway-Version": "2024-09-13",
@@ -257,14 +257,17 @@ class RunwayVideoProvider(BaseVideoProvider):
 
 
 class VeoVideoProvider(BaseVideoProvider):
-    """Google Vertex AI Veo (veo-3.1-generate-001 / veo-2.0-generate-001) — Async LRO polling."""
+    """Google Veo 3.1 (Vertex AI hoặc trực tiếp qua Gemini API khi bật VEO_VIA_GEMINI_API=1) — Async LRO polling."""
 
     provider_id = "veo"
-    display_name = "Google Veo (Vertex AI)"
+    display_name = "Google Veo 3.1"
     supported_durations = [4, 6, 8]
-    supported_aspect_ratios = ["9:16", "16:9", "1:1"]
+    supported_aspect_ratios = ["9:16", "16:9"]
     cost_per_sec_usd = 0.40
     supports_cancel = False
+
+    def _use_gemini_direct_api(self) -> bool:
+        return os.getenv("VEO_VIA_GEMINI_API", "").strip() == "1" and bool(os.getenv("GEMINI_API_KEY", "").strip())
 
     def _resolve_gcp_access_token(self) -> str:
         """Lấy access token GCP: ưu tiên tự làm mới qua Service Account/ADC, fallback GOOGLE_CLOUD_ACCESS_TOKEN."""
@@ -282,6 +285,8 @@ class VeoVideoProvider(BaseVideoProvider):
         return os.getenv("GOOGLE_CLOUD_ACCESS_TOKEN", "").strip()
 
     def is_configured(self) -> bool:
+        if self._use_gemini_direct_api():
+            return True
         proj = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
         gac = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
         static_tok = os.getenv("GOOGLE_CLOUD_ACCESS_TOKEN", "").strip()
@@ -289,9 +294,15 @@ class VeoVideoProvider(BaseVideoProvider):
 
     def get_status(self) -> Dict[str, Any]:
         st = super().get_status()
-        st["env_var"] = "GOOGLE_CLOUD_PROJECT + GOOGLE_APPLICATION_CREDENTIALS (hoặc GOOGLE_CLOUD_ACCESS_TOKEN)"
+        if self._use_gemini_direct_api():
+            st["env_var"] = "VEO_VIA_GEMINI_API=1 + GEMINI_API_KEY"
+            st["model"] = os.getenv("VEO_MODEL", "veo-3.1-lite")
+            st["cost_per_sec_usd"] = 0.05
+            st["note"] = "Sẵn sàng chạy Veo 3.1 Lite trực tiếp qua Gemini API (không cần Vertex GCP)."
+            return st
+        st["env_var"] = "GOOGLE_CLOUD_PROJECT + GOOGLE_APPLICATION_CREDENTIALS (hoặc VEO_VIA_GEMINI_API=1)"
         st["model"] = os.getenv("VEO_MODEL", "veo-3.1-generate-001")
-        st["note"] = "Sẵn sàng chạy Vertex AI Veo (hỗ trợ tự làm mới ADC token)." if st["configured"] else "Chưa cấu hình GOOGLE_CLOUD_PROJECT / GOOGLE_APPLICATION_CREDENTIALS trong .env."
+        st["note"] = "Sẵn sàng chạy Vertex AI Veo (hỗ trợ tự làm mới ADC token)." if st["configured"] else "Chưa cấu hình GOOGLE_CLOUD_PROJECT / GOOGLE_APPLICATION_CREDENTIALS (hoặc bật VEO_VIA_GEMINI_API=1)."
         return st
 
     def submit_and_poll(
@@ -302,15 +313,8 @@ class VeoVideoProvider(BaseVideoProvider):
         image_path: Optional[str] = None,
         cancel_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
-        project = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
-        token = self._resolve_gcp_access_token()
-        if not project or not token:
-            raise VideoProviderNotConfiguredError(self.provider_id, "GOOGLE_CLOUD_PROJECT + GOOGLE_APPLICATION_CREDENTIALS")
-
-        location = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1").strip()
-        model = os.getenv("VEO_MODEL", "veo-3.1-generate-001").strip()
+        safe_ratio = aspect_ratio if aspect_ratio in self.supported_aspect_ratios else "9:16"
         norm_dur = self.normalize_duration(duration_sec)
-        url = f"https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:predictLongRunning"
         instance: Dict[str, Any] = {"prompt": (prompt or "")[:1500]}
         if image_path and os.path.exists(image_path):
             mime = _detect_image_mime(image_path)
@@ -319,19 +323,36 @@ class VeoVideoProvider(BaseVideoProvider):
 
         payload = {
             "instances": [instance],
-            "parameters": {"aspectRatio": aspect_ratio, "durationSeconds": norm_dur, "sampleCount": 1},
+            "parameters": {"aspectRatio": safe_ratio, "durationSeconds": norm_dur, "sampleCount": 1},
         }
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+        if self._use_gemini_direct_api():
+            gem_key = os.getenv("GEMINI_API_KEY", "").strip()
+            model = os.getenv("VEO_MODEL", "veo-3.1-lite").strip()
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:predictLongRunning"
+            headers = {"x-goog-api-key": gem_key, "Content-Type": "application/json"}
+            poll_base = "https://generativelanguage.googleapis.com/v1beta"
+        else:
+            project = os.getenv("GOOGLE_CLOUD_PROJECT", "").strip()
+            token = self._resolve_gcp_access_token()
+            if not project or not token:
+                raise VideoProviderNotConfiguredError(self.provider_id, "GOOGLE_CLOUD_PROJECT + GOOGLE_APPLICATION_CREDENTIALS")
+            location = os.getenv("GOOGLE_CLOUD_LOCATION", "us-central1").strip()
+            model = os.getenv("VEO_MODEL", "veo-3.1-generate-001").strip()
+            url = f"https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/google/models/{model}:predictLongRunning"
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            poll_base = f"https://{location}-aiplatform.googleapis.com/v1"
+
         t0 = time.time()
         resp = requests.post(url, headers=headers, json=payload, timeout=30)
         if resp.status_code not in (200, 201):
-            raise VideoProviderError(f"Vertex Veo trả về HTTP {resp.status_code}: {resp.text[:250]}", provider=self.provider_id, http_status=resp.status_code)
+            raise VideoProviderError(f"Veo trả về HTTP {resp.status_code}: {resp.text[:250]}", provider=self.provider_id, http_status=resp.status_code)
 
         op_name = resp.json().get("name")
         if not op_name:
-            raise VideoProviderError("Vertex Veo không trả về operation name.", provider=self.provider_id)
+            raise VideoProviderError("Veo không trả về operation name.", provider=self.provider_id)
 
-        poll_url = f"https://{location}-aiplatform.googleapis.com/v1/{op_name}"
+        poll_url = f"{poll_base}/{op_name}"
         deadline = time.time() + int(os.getenv("VIDEO_AI_POLL_TIMEOUT_SEC", "240"))
         while time.time() < deadline:
             if cancel_event and cancel_event.is_set():
@@ -344,13 +365,23 @@ class VeoVideoProvider(BaseVideoProvider):
             if pdata.get("done"):
                 if pdata.get("error"):
                     raise VideoProviderError(f"Veo LRO lỗi: {pdata['error']}", provider=self.provider_id)
-                videos = ((pdata.get("response") or {}).get("videos") or [])
-                if not videos or not videos[0].get("bytesBase64Encoded"):
-                    raise VideoProviderError("Veo hoàn tất nhưng không có dữ liệu video base64.", provider=self.provider_id)
+                resp_obj = pdata.get("response") or {}
+                videos = resp_obj.get("videos") or []
+                gen_samples = ((resp_obj.get("generateVideoResponse") or {}).get("generatedSamples") or [])
                 out_name = f"veo_{int(time.time())}.mp4"
                 out_path = os.path.join(AI_CLIPS_DIR, out_name)
-                with open(out_path, "wb") as f:
-                    f.write(base64.b64decode(videos[0]["bytesBase64Encoded"]))
+                if videos and videos[0].get("bytesBase64Encoded"):
+                    with open(out_path, "wb") as f:
+                        f.write(base64.b64decode(videos[0]["bytesBase64Encoded"]))
+                elif gen_samples and ((gen_samples[0].get("video") or {}).get("uri")):
+                    dl_uri = gen_samples[0]["video"]["uri"]
+                    dl_r = requests.get(dl_uri, headers=headers, timeout=60)
+                    if dl_r.status_code != 200:
+                        raise VideoProviderError(f"Không tải được clip Veo từ URI (HTTP {dl_r.status_code}).", provider=self.provider_id)
+                    with open(out_path, "wb") as f:
+                        f.write(dl_r.content)
+                else:
+                    raise VideoProviderError("Veo hoàn tất nhưng không có dữ liệu video.", provider=self.provider_id)
                 return {
                     "success": True,
                     "provider": self.provider_id,
@@ -359,12 +390,12 @@ class VeoVideoProvider(BaseVideoProvider):
                     "clip_path": out_path,
                     "clip_url": f"/media/generated_videos/ai_clips/{out_name}",
                     "duration_sec": norm_dur,
-                    "aspect_ratio": aspect_ratio,
+                    "aspect_ratio": safe_ratio,
                     "ai_generated": True,
                     "cost_estimate": self.estimate_cost(norm_dur),
                     "duration_ms": int((time.time() - t0) * 1000),
                 }
-        raise VideoProviderError("Vertex Veo polling timeout.", code="TIMEOUT", provider=self.provider_id, http_status=504)
+        raise VideoProviderError("Veo polling timeout.", code="TIMEOUT", provider=self.provider_id, http_status=504)
 
 
 class KlingVideoProvider(BaseVideoProvider):

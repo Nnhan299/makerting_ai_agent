@@ -378,7 +378,16 @@ class TestV3ApiEndpoints:
 
     def test_publish_now_simulated(self):
         pid = get_first_post_id()
-        r = requests.post(f"{API_BASE}/posts/{pid}/publish-now", timeout=20)
+        auth_headers = {}
+        for uname, pwd in (("admin", "admin123"), ("nhan", "nhan1903")):
+            try:
+                rl = requests.post(f"{API_BASE}/auth/login", json={"username": uname, "password": pwd}, timeout=5)
+                if rl.status_code == 200 and rl.json().get("access_token"):
+                    auth_headers = {"Authorization": f"Bearer {rl.json()['access_token']}"}
+                    break
+            except Exception:
+                pass
+        r = requests.post(f"{API_BASE}/posts/{pid}/publish-now", headers=auth_headers, timeout=20)
         assert r.status_code == 200, f"{r.status_code}: {r.text}"
         assert 'status' in r.json()
 

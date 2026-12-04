@@ -16,6 +16,15 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from database.connection import get_connection, get_db_type
 from services.publishers.facebook_publisher import publish_text_or_photo, publish_reel, fetch_post_metrics
 from services.publishers.youtube_publisher import upload_short, fetch_video_metrics
+from services.publishers.website_publisher import (
+    publish_to_wordpress,
+    publish_to_webhook,
+    publish_to_aura_web,
+    publish_to_instagram,
+    publish_to_tiktok,
+    is_wordpress_configured,
+    is_webhook_configured,
+)
 from services.vector_memory import save_brand_memory
 
 logger = logging.getLogger("SchedulerService")
@@ -89,10 +98,11 @@ def _find_post_video_path(conn, post_id: int) -> str:
     return fallback if os.path.isfile(fallback) else ""
 
 
-def publish_post_now(post_id: int, force: bool = False) -> Dict[str, Any]:
+def publish_post_now(post_id: int, force: bool = False, target_platform: Optional[str] = None) -> Dict[str, Any]:
     """
-    Xuất bản ngay lập tức một bài viết lên nền tảng xã hội tương ứng.
+    Xuất bản ngay lập tức một bài viết lên nền tảng đích (Fanpage Facebook / Reels / YouTube Shorts / Website WordPress / Webhook / AuraAI Web).
     - Tuân thủ Quy tắc A3.13: Chặn xuất bản nếu bài viết chưa được người dùng phê duyệt (Approved/Published).
+    - Chỉ đánh dấu `Published` trong DB khi nhà cung cấp trả về `success=True` (không báo ảo khi API lỗi).
     - Tự động đính kèm tệp ảnh thật (`media_url`) hoặc tệp video MP4 thật đã dựng từ DB.
     """
     conn = get_connection()
@@ -144,33 +154,97 @@ def publish_post_now(post_id: int, force: bool = False) -> Dict[str, Any]:
         local_video_path = _find_post_video_path(conn, p_id)
 
         channel_lower = (p_chan or "").lower()
-        pub_res = {}
+        req_target = (target_platform or "").strip().lower()
+        if not req_target or req_target == "auto":
+            if "youtube" in channel_lower or "short" in channel_lower:
+                req_target = "youtube_shorts"
+            elif "reel" in channel_lower:
+                req_target = "facebook_reels"
+            elif any(k in channel_lower for k in ("website", "blog", "wordpress", "web")):
+                if is_wordpress_configured():
+                    req_target = "wordpress"
+                elif is_webhook_configured():
+                    req_target = "webhook"
+                else:
+                    req_target = "aura_web"
+            else:
+                req_target = "facebook_page"
 
-        if "youtube" in channel_lower or "short" in channel_lower:
+        pub_res: Dict[str, Any] = {}
+        platform = req_target
+        ext_id = None
+        post_url = None
+
+        if req_target == "youtube_shorts":
             pub_res = upload_short(
                 video_path=local_video_path,
                 title=p_title or f"AuraAI Short #{p_id}",
                 description=p_content,
             )
-            platform = "youtube_shorts"
             ext_id = pub_res.get("video_id")
             post_url = pub_res.get("post_url")
-        elif "reel" in channel_lower:
+        elif req_target == "facebook_reels":
             pub_res = publish_reel(
                 video_path=local_video_path,
                 description=f"{p_title}\n\n{p_content}",
             )
-            platform = "facebook_reels"
+            ext_id = pub_res.get("external_post_id")
+            post_url = pub_res.get("post_url")
+        elif req_target == "wordpress":
+            pub_res = publish_to_wordpress(
+                title=p_title or f"Bài viết #{p_id}",
+                content=p_content,
+                image_path=local_image_path,
+            )
+            ext_id = pub_res.get("external_post_id")
+            post_url = pub_res.get("post_url")
+        elif req_target == "webhook":
+            pub_res = publish_to_webhook(
+                post_id=p_id,
+                title=p_title or f"Bài viết #{p_id}",
+                content=p_content,
+                channel=p_chan or "Website",
+                media_url=p_media_url,
+                image_path=local_image_path,
+            )
+            ext_id = pub_res.get("external_post_id")
+            post_url = pub_res.get("post_url")
+        elif req_target == "aura_web":
+            pub_res = publish_to_aura_web(post_id=p_id, title=p_title or "")
+            ext_id = pub_res.get("external_post_id")
+            post_url = pub_res.get("post_url")
+        elif req_target == "instagram":
+            pub_base = os.getenv("PUBLIC_MEDIA_BASE_URL", "").strip().rstrip("/")
+            pub_img = f"{pub_base}{p_media_url}" if (pub_base and str(p_media_url or "").startswith("/media/")) else str(p_media_url or "")
+            pub_res = publish_to_instagram(caption=f"{p_title}\n\n{p_content}", public_image_url=pub_img)
+            ext_id = pub_res.get("external_post_id")
+            post_url = pub_res.get("post_url")
+        elif req_target == "tiktok":
+            pub_res = publish_to_tiktok(title=p_title or f"AuraAI #{p_id}", video_path=local_video_path)
             ext_id = pub_res.get("external_post_id")
             post_url = pub_res.get("post_url")
         else:
+            platform = "facebook_page"
             pub_res = publish_text_or_photo(
                 message=f"{p_title}\n\n{p_content}",
                 image_path=local_image_path,
             )
-            platform = "facebook_page"
             ext_id = pub_res.get("external_post_id")
             post_url = pub_res.get("post_url")
+
+        # CHỈ chuyển trạng thái Published nếu nhà cung cấp thực sự xuất bản thành công
+        if not (pub_res or {}).get("success"):
+            err_msg = (pub_res or {}).get("error") or f"Xuất bản lên {platform} thất bại."
+            logger.warning(f"Xuất bản bài #{post_id} lên {platform} không thành công: {err_msg}")
+            return {
+                "success": False,
+                "status": "Failed",
+                "post_id": post_id,
+                "platform": platform,
+                "mode": (pub_res or {}).get("mode", "error"),
+                "error": err_msg,
+                "detail": err_msg,
+            }
 
         # Cập nhật trạng thái bài viết thành Published
         cursor.execute(

@@ -62,7 +62,7 @@ END $$;
 CREATE TABLE IF NOT EXISTS published_posts_metrics (
     id BIGSERIAL PRIMARY KEY,
     post_id BIGINT REFERENCES campaign_posts(id) ON DELETE CASCADE,
-    platform VARCHAR(50) NOT NULL CHECK (platform IN ('facebook_page', 'facebook_reels', 'youtube_shorts')),
+    platform VARCHAR(50) NOT NULL CHECK (platform IN ('facebook_page', 'facebook_reels', 'youtube_shorts', 'wordpress', 'webhook', 'aura_web', 'instagram', 'tiktok', 'website')),
     external_post_id VARCHAR(255),
     post_url TEXT,
     status VARCHAR(50) DEFAULT 'Published',
