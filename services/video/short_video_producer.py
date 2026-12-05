@@ -31,7 +31,10 @@ from services.video.tts_provider import tts_manager, VOICE_CATALOG
 
 logger = logging.getLogger("ShortVideoProducer")
 
-MEDIA_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "media")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+_DEFAULT_MEDIA_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "media")
+MEDIA_ROOT = os.path.abspath(os.getenv("MEDIA_DIR") or _DEFAULT_MEDIA_ROOT)
 GENERATED_VIDEOS_DIR = os.path.join(MEDIA_ROOT, "generated_videos")
 PROJECTS_DIR = os.path.join(GENERATED_VIDEOS_DIR, "projects")
 BGM_DIR = os.path.join(MEDIA_ROOT, "bgm")
@@ -639,7 +642,7 @@ def render_single_scene_clip(
             ]
 
         ff_timeout = int(os.getenv("FFMPEG_TIMEOUT_SEC", "120"))
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout, creationflags=_NO_WINDOW)
         if proc.returncode != 0 or not os.path.exists(output_mp4_path):
             raise RuntimeError(f"FFmpeg scene render failed: {proc.stderr.decode(errors='ignore')[-400:]}")
     finally:
@@ -692,7 +695,7 @@ def _stitch_scene_clips(
         try:
             ff_timeout = int(os.getenv("FFMPEG_TIMEOUT_SEC", "120"))
             cmd = [ff, "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", output_video_only_path]
-            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout)
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout, creationflags=_NO_WINDOW)
             if proc.returncode != 0:
                 raise RuntimeError(proc.stderr.decode(errors="ignore")[-300:])
         finally:
@@ -734,7 +737,7 @@ def _stitch_scene_clips(
         output_video_only_path,
     ])
     ff_timeout = int(os.getenv("FFMPEG_TIMEOUT_SEC", "120"))
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout, creationflags=_NO_WINDOW)
     if proc.returncode != 0 or not os.path.exists(output_video_only_path):
         logger.warning(f"xfade fallback to concat: {proc.stderr.decode(errors='ignore')[-250:]}")
         return _stitch_scene_clips([(c, d, "none") for c, d, _ in clip_entries], output_video_only_path, 0.0, fps)
@@ -813,7 +816,7 @@ def _mux_video_and_audio(
         ]
 
     ff_timeout = int(os.getenv("FFMPEG_TIMEOUT_SEC", "120"))
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout, creationflags=_NO_WINDOW)
     if proc.returncode != 0 or not os.path.exists(final_mp4_path):
         raise RuntimeError(f"FFmpeg audio mux failed: {proc.stderr.decode(errors='ignore')[-350:]}")
     return has_voice or has_bgm
@@ -1008,7 +1011,7 @@ def probe_video_metadata(video_path: str) -> Dict[str, Any]:
         try:
             proc = subprocess.run(
                 [ffprobe_exe, "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", video_path],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30, creationflags=_NO_WINDOW,
             )
             if proc.returncode == 0:
                 info = json.loads(proc.stdout)
@@ -1028,7 +1031,7 @@ def probe_video_metadata(video_path: str) -> Dict[str, Any]:
 
     # Parse chuẩn từ `ffmpeg -hide_banner -i` (luôn có sẵn trên Windows qua imageio_ffmpeg)
     ff = get_ffmpeg_binary()
-    proc = subprocess.run([ff, "-hide_banner", "-i", video_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="ignore", timeout=30)
+    proc = subprocess.run([ff, "-hide_banner", "-i", video_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="ignore", timeout=30, creationflags=_NO_WINDOW)
     stderr = proc.stderr or ""
 
     dur = 0.0
@@ -1068,8 +1071,8 @@ def compute_video_motion_score(video_path: str, t1: float = 0.5, t2: float = 2.5
     f1 = video_path + ".frame1.png"
     f2 = video_path + ".frame2.png"
     try:
-        subprocess.run([ff, "-y", "-ss", f"{t1:.2f}", "-i", video_path, "-vframes", "1", f1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-        subprocess.run([ff, "-y", "-ss", f"{t2:.2f}", "-i", video_path, "-vframes", "1", f2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        subprocess.run([ff, "-y", "-ss", f"{t1:.2f}", "-i", video_path, "-vframes", "1", f1], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, creationflags=_NO_WINDOW)
+        subprocess.run([ff, "-y", "-ss", f"{t2:.2f}", "-i", video_path, "-vframes", "1", f2], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, creationflags=_NO_WINDOW)
         if not (os.path.exists(f1) and os.path.exists(f2)):
             return 0.0
         a1 = np.array(Image.open(f1).convert("RGB"), dtype=np.float32)

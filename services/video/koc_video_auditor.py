@@ -25,7 +25,10 @@ from services.video.stt_provider import stt_manager, format_seconds_to_timestamp
 
 logger = logging.getLogger("KOCVideoAuditor")
 
-MEDIA_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "media")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+
+_DEFAULT_MEDIA_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "media")
+MEDIA_ROOT = os.path.abspath(os.getenv("MEDIA_DIR") or _DEFAULT_MEDIA_ROOT)
 UPLOAD_KOC_DIR = os.path.join(MEDIA_ROOT, "uploaded_koc")
 TEMP_DIR = os.path.join(MEDIA_ROOT, "temp")
 
@@ -54,7 +57,7 @@ def extract_audio_from_video(video_path: str, output_audio_path: str) -> str:
         output_audio_path,
     ]
     ff_timeout = int(os.getenv("FFMPEG_TIMEOUT_SEC", "120"))
-    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout)
+    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout, creationflags=_NO_WINDOW)
     return output_audio_path
 
 
@@ -135,7 +138,7 @@ def _extract_onscreen_ocr_segments(video_path: str, max_frames: int = 3) -> List
             fp = os.path.join(TEMP_DIR, f"koc_kf_{base_id}_{idx}.png")
             subprocess.run(
                 [ff, "-y", "-ss", f"{ts:.2f}", "-i", video_path, "-vframes", "1", fp],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=min(30, ff_timeout),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=min(30, ff_timeout), creationflags=_NO_WINDOW,
             )
             if os.path.isfile(fp):
                 frame_paths.append((ts, fp))

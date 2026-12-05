@@ -27,6 +27,7 @@ import requests
 import imageio_ffmpeg
 
 logger = logging.getLogger("TTSProvider")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def _get_ffmpeg() -> str:
@@ -56,7 +57,7 @@ def _apply_speed_and_convert_wav_to_mp3(
         cmd.extend(["-af", ",".join(filters)])
     cmd.extend(["-ar", "44100", "-ac", "2", "-c:a", "libmp3lame", "-b:a", "128k", out_mp3_path])
     ff_timeout = int(os.getenv("FFMPEG_TIMEOUT_SEC", "120"))
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout, creationflags=_NO_WINDOW)
     if proc.returncode != 0 or not os.path.exists(out_mp3_path) or os.path.getsize(out_mp3_path) < 100:
         raise RuntimeError(f"FFmpeg convert TTS audio failed: {proc.stderr.decode(errors='ignore')[:250]}")
 
@@ -67,7 +68,7 @@ def _probe_audio_duration(audio_path: str) -> float:
     """Đọc thời lượng thực (giây) của file audio bằng ffmpeg -i."""
     import re
     ff = _get_ffmpeg()
-    proc = subprocess.run([ff, "-i", audio_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="ignore", timeout=30)
+    proc = subprocess.run([ff, "-i", audio_path], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="ignore", timeout=30, creationflags=_NO_WINDOW)
     m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", proc.stderr or "")
     if m:
         return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))

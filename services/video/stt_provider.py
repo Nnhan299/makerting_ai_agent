@@ -22,6 +22,7 @@ import requests
 import imageio_ffmpeg
 
 logger = logging.getLogger("STTProvider")
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
 
 def _get_ffmpeg() -> str:
@@ -50,7 +51,7 @@ def extract_wav_16k_mono(input_media_path: str, output_wav_path: str) -> Dict[st
         output_wav_path,
     ]
     ff_timeout = int(os.getenv("FFMPEG_TIMEOUT_SEC", "120"))
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=ff_timeout, creationflags=_NO_WINDOW)
     if proc.returncode != 0 or not os.path.exists(output_wav_path) or os.path.getsize(output_wav_path) <= 44:
         return {"has_audio": False, "duration_sec": 0.0, "rms": 0.0}
 
@@ -178,8 +179,11 @@ class GeminiSTTProvider(BaseSTTProvider):
             'BẮT BUỘC trả về JSON array đúng định dạng: [{"start_sec": 0.0, "end_sec": 4.5, "text": "..."}]'
         )
 
-        primary = os.getenv("GEMINI_STT_MODEL", "gemini-3.6-flash").strip()
-        models = [primary] + [m for m in ("gemini-3.6-flash", "gemini-3.5-transcribe", "gemini-3.5-flash") if m != primary]
+        primary = os.getenv("GEMINI_STT_MODEL", "gemini-3-flash-preview").strip()
+        models = [primary] + [
+            m for m in ("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.5-transcribe")
+            if m != primary
+        ]
 
         last_err = None
         for model_name in models:
