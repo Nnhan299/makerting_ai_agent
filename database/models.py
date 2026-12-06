@@ -125,7 +125,7 @@ PG_PUBLISHED_METRICS_TABLE = """
 CREATE TABLE IF NOT EXISTS published_posts_metrics (
     id                  BIGSERIAL PRIMARY KEY,
     post_id             BIGINT REFERENCES campaign_posts(id) ON DELETE CASCADE,
-    platform            VARCHAR(50) NOT NULL CHECK (platform IN ('facebook_page', 'facebook_reels', 'youtube_shorts')),
+    platform            VARCHAR(50) NOT NULL CHECK (platform IN ('facebook_page', 'facebook_reels', 'youtube_shorts', 'wordpress', 'webhook', 'aura_web', 'instagram', 'tiktok', 'website')),
     external_post_id    VARCHAR(255),
     post_url            TEXT,
     status              VARCHAR(50) DEFAULT 'Published',
@@ -396,7 +396,7 @@ SQLITE_PUBLISHED_METRICS_TABLE = """
 CREATE TABLE IF NOT EXISTS published_posts_metrics (
     id                  INTEGER PRIMARY KEY AUTOINCREMENT,
     post_id             INTEGER REFERENCES campaign_posts(id) ON DELETE CASCADE,
-    platform            TEXT NOT NULL CHECK (platform IN ('facebook_page', 'facebook_reels', 'youtube_shorts')),
+    platform            TEXT NOT NULL CHECK (platform IN ('facebook_page', 'facebook_reels', 'youtube_shorts', 'wordpress', 'webhook', 'aura_web', 'instagram', 'tiktok', 'website')),
     external_post_id    TEXT,
     post_url            TEXT,
     status              TEXT DEFAULT 'Published',
@@ -865,6 +865,7 @@ def init_database():
                     "ALTER TABLE campaign_posts ADD COLUMN IF NOT EXISTS disclosure_label TEXT;",
                     "ALTER TABLE campaign_posts ADD COLUMN IF NOT EXISTS hook TEXT;",
                     "ALTER TABLE campaign_posts ADD COLUMN IF NOT EXISTS hashtags TEXT[] DEFAULT '{}';",
+                    "ALTER TABLE campaign_posts ADD COLUMN IF NOT EXISTS ad_metadata_json TEXT;",
                     "ALTER TABLE campaign_posts ADD COLUMN IF NOT EXISTS assigned_to TEXT;",
                     "ALTER TABLE campaign_posts ADD COLUMN IF NOT EXISTS version INT DEFAULT 1;",
                     "ALTER TABLE campaign_posts ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;",
@@ -889,6 +890,8 @@ def init_database():
                     "ALTER TABLE performance_metrics ADD COLUMN IF NOT EXISTS import_batch_id VARCHAR(100);",
                     "ALTER TABLE published_posts_metrics ADD COLUMN IF NOT EXISTS mode VARCHAR(30) DEFAULT 'simulated';",
                     "ALTER TABLE published_posts_metrics ADD COLUMN IF NOT EXISTS data_source VARCHAR(50) DEFAULT 'scheduler_sync';",
+                    "ALTER TABLE published_posts_metrics DROP CONSTRAINT IF EXISTS published_posts_metrics_platform_check;",
+                    "ALTER TABLE published_posts_metrics ADD CONSTRAINT published_posts_metrics_platform_check CHECK (platform IN ('facebook_page', 'facebook_reels', 'youtube_shorts', 'wordpress', 'webhook', 'aura_web', 'instagram', 'tiktok', 'website'));",
                     "ALTER TABLE users ADD COLUMN IF NOT EXISTS last_login TIMESTAMPTZ;"
                 ]:
                     try:
@@ -938,6 +941,7 @@ def init_database():
                 "ALTER TABLE campaign_posts ADD COLUMN disclosure_label TEXT",
                 "ALTER TABLE campaign_posts ADD COLUMN hook TEXT",
                 "ALTER TABLE campaign_posts ADD COLUMN hashtags TEXT DEFAULT '[]'",
+                "ALTER TABLE campaign_posts ADD COLUMN ad_metadata_json TEXT",
                 "ALTER TABLE campaign_posts ADD COLUMN assigned_to TEXT",
                 "ALTER TABLE campaign_posts ADD COLUMN disclosure_label TEXT",
                 "ALTER TABLE campaigns ADD COLUMN product_id INTEGER",

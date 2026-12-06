@@ -15,9 +15,27 @@ export function getAuthHeaders(extra = {}) {
   return headers;
 }
 
+export async function authFetch(url, options = {}) {
+  const merged = {
+    credentials: 'include',
+    ...options,
+    headers: getAuthHeaders(options.headers || {}),
+  };
+  const res = await fetch(url, merged);
+  if (res.status === 401 && typeof window !== 'undefined' && !String(url).includes('/auth/login') && !String(url).includes('/login')) {
+    try {
+      const hasToken = !!localStorage.getItem('aura_token');
+      if (hasToken) {
+        window.dispatchEvent(new CustomEvent('aura:unauthorized'));
+      }
+    } catch (e) {}
+  }
+  return res;
+}
+
 export async function fetchHealth() {
   try {
-    const res = await fetch(`${API_BASE}/health`, { credentials: 'include' });
+    const res = await authFetch(`${API_BASE}/health`, { credentials: 'include' });
     if (!res.ok) throw new Error('API error');
     return await res.json();
   } catch (err) {
@@ -28,7 +46,7 @@ export async function fetchHealth() {
 
 export async function fetchCampaigns() {
   try {
-    const res = await fetch(`${API_BASE}/campaigns`);
+    const res = await authFetch(`${API_BASE}/campaigns`);
     if (!res.ok) throw new Error('Failed to fetch campaigns');
     return await res.json();
   } catch (err) {
@@ -39,7 +57,7 @@ export async function fetchCampaigns() {
 
 export async function createCampaignApi(campaignData) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns`, {
+    const res = await authFetch(`${API_BASE}/campaigns`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(campaignData)
@@ -53,7 +71,7 @@ export async function createCampaignApi(campaignData) {
 
 export async function deleteCampaignApi(campaignId) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}`, {
       method: 'DELETE'
     });
     return await res.json();
@@ -65,7 +83,7 @@ export async function deleteCampaignApi(campaignId) {
 
 export async function updateCampaignApi(campaignId, campaignData) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(campaignData)
@@ -79,7 +97,7 @@ export async function updateCampaignApi(campaignId, campaignData) {
 
 export async function fetchBrandRules() {
   try {
-    const res = await fetch(`${API_BASE}/brand-rules`);
+    const res = await authFetch(`${API_BASE}/brand-rules`);
     if (!res.ok) throw new Error('Failed to fetch brand rules');
     return await res.json();
   } catch (err) {
@@ -90,7 +108,7 @@ export async function fetchBrandRules() {
 
 export async function createBrandRuleApi(ruleData) {
   try {
-    const res = await fetch(`${API_BASE}/brand-rules`, {
+    const res = await authFetch(`${API_BASE}/brand-rules`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(ruleData)
@@ -104,7 +122,7 @@ export async function createBrandRuleApi(ruleData) {
 
 export async function updateBrandRuleApi(ruleId, ruleData) {
   try {
-    const res = await fetch(`${API_BASE}/brand-rules/${ruleId}`, {
+    const res = await authFetch(`${API_BASE}/brand-rules/${ruleId}`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(ruleData)
@@ -119,7 +137,7 @@ export async function updateBrandRuleApi(ruleId, ruleData) {
 export async function fetchPosts(campaignId) {
   try {
     const url = campaignId ? `${API_BASE}/posts?campaign_id=${campaignId}` : `${API_BASE}/posts`;
-    const res = await fetch(url);
+    const res = await authFetch(url);
     if (!res.ok) throw new Error('Failed to fetch posts');
     return await res.json();
   } catch (err) {
@@ -130,21 +148,34 @@ export async function fetchPosts(campaignId) {
 
 export async function updatePostApi(postId, postData) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}`, {
+    const res = await authFetch(`${API_BASE}/posts/${postId}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(postData)
     });
-    return await res.json();
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        success: false,
+        error: true,
+        status: res.status,
+        detail: _extractErrorText(data.detail, `HTTP ${res.status}`)
+      };
+    }
+    return data;
   } catch (err) {
     console.error('API update post error:', err);
-    return null;
+    return {
+      success: false,
+      error: true,
+      detail: err.message || 'Không kết nối được backend.'
+    };
   }
 }
 
 export async function publishPostApi(postId) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/publish`, {
+    const res = await authFetch(`${API_BASE}/posts/${postId}/publish`, {
       method: 'POST'
     });
     return await res.json();
@@ -156,7 +187,7 @@ export async function publishPostApi(postId) {
 
 export async function fetchUsers() {
   try {
-    const res = await fetch(`${API_BASE}/users`);
+    const res = await authFetch(`${API_BASE}/users`);
     if (!res.ok) throw new Error('Failed to fetch users');
     return await res.json();
   } catch (err) {
@@ -167,7 +198,7 @@ export async function fetchUsers() {
 
 export async function createUserApi(userData) {
   try {
-    const res = await fetch(`${API_BASE}/users`, {
+    const res = await authFetch(`${API_BASE}/users`, {
       method: 'POST',
       credentials: 'include',
       headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -184,7 +215,7 @@ export async function createUserApi(userData) {
 export async function deleteUserApi(userId, userRole = '') {
   try {
     const extra = userRole ? { 'X-User-Role': userRole } : {};
-    const res = await fetch(`${API_BASE}/users/${userId}`, {
+    const res = await authFetch(`${API_BASE}/users/${userId}`, {
       method: 'DELETE',
       credentials: 'include',
       headers: getAuthHeaders(extra),
@@ -199,7 +230,7 @@ export async function deleteUserApi(userId, userRole = '') {
 
 export async function fetchStats() {
   try {
-    const res = await fetch(`${API_BASE}/stats`);
+    const res = await authFetch(`${API_BASE}/stats`);
     if (!res.ok) throw new Error('Failed to fetch stats');
     return await res.json();
   } catch (err) {
@@ -209,12 +240,24 @@ export async function fetchStats() {
 }
 
 export async function loginApi(username, password, rememberMe = false) {
-  const res = await fetch(`${API_BASE}/auth/login`, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password, remember_me: rememberMe })
-  });
+  let res;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      res = await fetch(`${API_BASE}/auth/login`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password, remember_me: rememberMe })
+      });
+      break;
+    } catch (netErr) {
+      if (attempt === 0) {
+        await new Promise(r => setTimeout(r, 700));
+        continue;
+      }
+      throw new Error('Không kết nối được máy chủ cục bộ AuraAI. Hãy chờ vài giây rồi thử lại hoặc đóng và mở lại ứng dụng.');
+    }
+  }
   if (!res.ok) {
     const errData = await res.json().catch(() => ({}));
     throw new Error(_extractErrorText(errData.detail, 'Đăng nhập không thành công'));
@@ -224,21 +267,21 @@ export async function loginApi(username, password, rememberMe = false) {
 
 export async function runComplianceCheckApi(postId) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/compliance-check`, { method: 'POST' });
+    const res = await authFetch(`${API_BASE}/posts/${postId}/compliance-check`, { method: 'POST' });
     return await res.json();
   } catch (err) { return null; }
 }
 
 export async function fetchPerformanceApi(campaignId) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/performance`);
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/performance`);
     return res.ok ? await res.json() : null;
   } catch (err) { return null; }
 }
 
 export async function submitPerformanceApi(campaignId, data) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/performance`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/performance`, {
       method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(data)
     });
     return await res.json();
@@ -247,21 +290,21 @@ export async function submitPerformanceApi(campaignId, data) {
 
 export async function fetchProductsApi() {
   try {
-    const res = await fetch(`${API_BASE}/products`);
+    const res = await authFetch(`${API_BASE}/products`);
     return res.ok ? await res.json() : [];
   } catch (err) { return []; }
 }
 
 export async function fetchProductClaimsApi(productId) {
   try {
-    const res = await fetch(`${API_BASE}/products/${productId}/claims`);
+    const res = await authFetch(`${API_BASE}/products/${productId}/claims`);
     return res.ok ? await res.json() : [];
   } catch (err) { return []; }
 }
 
 export async function createClaimApi(productId, data) {
   try {
-    const res = await fetch(`${API_BASE}/products/${productId}/claims`, {
+    const res = await authFetch(`${API_BASE}/products/${productId}/claims`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
@@ -272,7 +315,7 @@ export async function createClaimApi(productId, data) {
 
 export async function approveClaimApi(claimId, approvedBy = "Legal Reviewer") {
   try {
-    const res = await fetch(`${API_BASE}/claims/${claimId}/approve`, {
+    const res = await authFetch(`${API_BASE}/claims/${claimId}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ approved_by: approvedBy })
@@ -283,7 +326,7 @@ export async function approveClaimApi(claimId, approvedBy = "Legal Reviewer") {
 
 export async function callAiJobApi(agent, payload = {}) {
   try {
-    const res = await fetch(`${API_BASE}/ai-jobs`, {
+    const res = await authFetch(`${API_BASE}/ai-jobs`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ agent, ...payload })
@@ -523,12 +566,12 @@ export async function callAiJobApi(agent, payload = {}) {
   }
 }
 
-export async function runCampaignPipelineApi(campaignId, brandRuleId = 1) {
+export async function runCampaignPipelineApi(campaignId, brandRuleId = 1, adStyle = 'auto_mix', numPosts = 5) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/run-pipeline`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/run-pipeline`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ brand_rule_id: brandRuleId })
+      body: JSON.stringify({ brand_rule_id: brandRuleId, num_posts: numPosts, ad_style: adStyle })
     });
     if (res.ok) return await res.json();
     throw new Error(`Pipeline API error: ${res.status}`);
@@ -550,7 +593,7 @@ export async function runCampaignPipelineApi(campaignId, brandRuleId = 1) {
 
 export async function fetchMarketAnalysisApi(campaignId) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/market-analysis`);
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/market-analysis`);
     return res.ok ? await res.json() : null;
   } catch (err) {
     console.warn('fetchMarketAnalysisApi fallback:', err);
@@ -560,7 +603,7 @@ export async function fetchMarketAnalysisApi(campaignId) {
 
 export async function saveMarketAnalysisApi(campaignId, data) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/market-analysis`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/market-analysis`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
@@ -574,7 +617,7 @@ export async function saveMarketAnalysisApi(campaignId, data) {
 
 export async function fetchPartnersApi() {
   try {
-    const res = await fetch(`${API_BASE}/partners`);
+    const res = await authFetch(`${API_BASE}/partners`);
     return res.ok ? await res.json() : [];
   } catch (err) {
     return [];
@@ -583,7 +626,7 @@ export async function fetchPartnersApi() {
 
 export async function createPartnerApi(data) {
   try {
-    const res = await fetch(`${API_BASE}/partners`, {
+    const res = await authFetch(`${API_BASE}/partners`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
@@ -596,7 +639,7 @@ export async function createPartnerApi(data) {
 
 export async function fetchApiKeysConfig() {
   try {
-    const res = await fetch(`${API_BASE}/config/api-keys`);
+    const res = await authFetch(`${API_BASE}/config/api-keys`);
     return res.ok ? await res.json() : null;
   } catch (err) {
     return null;
@@ -612,7 +655,7 @@ export async function saveApiKeysApi(keys, userRole = '') {
       tiktok_secret: keys.tiktok_secret || keys.tiktok_key || undefined,
       meta_token: keys.meta_token || undefined,
     };
-    const res = await fetch(`${API_BASE}/config/api-keys`, {
+    const res = await authFetch(`${API_BASE}/config/api-keys`, {
       method: 'POST',
       credentials: 'include',
       headers: getAuthHeaders(extra),
@@ -628,7 +671,7 @@ export async function saveApiKeysApi(keys, userRole = '') {
 export async function clearCacheApi(userRole = '') {
   try {
     const extra = userRole ? { 'X-User-Role': userRole } : {};
-    const res = await fetch(`${API_BASE}/admin/clear-cache`, {
+    const res = await authFetch(`${API_BASE}/admin/clear-cache`, {
       method: 'POST',
       credentials: 'include',
       headers: getAuthHeaders(extra),
@@ -644,7 +687,7 @@ export async function clearCacheApi(userRole = '') {
 
 export async function generatePostImage(postId, title = null) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/generate-image`, {
+    const res = await authFetch(`${API_BASE}/posts/${postId}/generate-image`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title })
@@ -669,7 +712,7 @@ export async function uploadProductMedia(file, campaignId = null, assetType = 'p
     if (campaignId) formData.append('campaign_id', campaignId);
     formData.append('asset_type', assetType);
     formData.append('rights_confirmed', rightsConfirmed ? 'true' : 'false');
-    const res = await fetch(`${API_BASE}/media/upload-product`, {
+    const res = await authFetch(`${API_BASE}/media/upload-product`, {
       method: 'POST',
       body: formData
     });
@@ -682,7 +725,7 @@ export async function uploadProductMedia(file, campaignId = null, assetType = 'p
 
 export async function generateImageVariants(payload) {
   try {
-    const res = await fetch(`${API_BASE}/images/generate-variants`, {
+    const res = await authFetch(`${API_BASE}/images/generate-variants`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -703,7 +746,7 @@ export async function generateImageVariants(payload) {
 
 export async function aiPromptAssist(payload) {
   try {
-    const res = await fetch(`${API_BASE}/images/ai-prompt-assist`, {
+    const res = await authFetch(`${API_BASE}/images/ai-prompt-assist`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -716,7 +759,7 @@ export async function aiPromptAssist(payload) {
 
 export async function getImageStyles() {
   try {
-    const res = await fetch(`${API_BASE}/images/styles`);
+    const res = await authFetch(`${API_BASE}/images/styles`);
     return res.ok ? await res.json() : { styles: [], aspect_ratios: [], industries: [], objectives: [], characters: [], compositions: [] };
   } catch (err) {
     return { styles: [], aspect_ratios: [], industries: [], objectives: [], characters: [], compositions: [] };
@@ -725,7 +768,7 @@ export async function getImageStyles() {
 
 export async function getImageProviderStatus() {
   try {
-    const res = await fetch(`${API_BASE}/images/providers/status`);
+    const res = await authFetch(`${API_BASE}/images/providers/status`);
     return res.ok ? await res.json() : null;
   } catch (err) {
     return null;
@@ -736,7 +779,7 @@ export async function getImageJobs(params = {}) {
   try {
     const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ''));
     const qs = new URLSearchParams(clean).toString();
-    const res = await fetch(`${API_BASE}/images/jobs${qs ? `?${qs}` : ''}`);
+    const res = await authFetch(`${API_BASE}/images/jobs${qs ? `?${qs}` : ''}`);
     return res.ok ? await res.json() : [];
   } catch (err) {
     return [];
@@ -745,7 +788,7 @@ export async function getImageJobs(params = {}) {
 
 export async function cancelImageJob(jobId) {
   try {
-    const res = await fetch(`${API_BASE}/images/jobs/${jobId}/cancel`, { method: 'POST' });
+    const res = await authFetch(`${API_BASE}/images/jobs/${jobId}/cancel`, { method: 'POST' });
     return res.ok ? await res.json() : null;
   } catch (err) {
     return null;
@@ -756,7 +799,7 @@ export async function getMediaAssets(params = {}) {
   try {
     const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ''));
     const qs = new URLSearchParams(clean).toString();
-    const res = await fetch(`${API_BASE}/media/assets${qs ? `?${qs}` : ''}`, {
+    const res = await authFetch(`${API_BASE}/media/assets${qs ? `?${qs}` : ''}`, {
       credentials: 'include',
       headers: getAuthHeaders(),
     });
@@ -768,7 +811,7 @@ export async function getMediaAssets(params = {}) {
 
 export async function generatePostScript(postId) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/generate-script`, { method: 'POST' });
+    const res = await authFetch(`${API_BASE}/posts/${postId}/generate-script`, { method: 'POST' });
     const data = await res.json().catch(() => ({}));
     return res.ok ? data : { error: true, detail: data.detail || `HTTP ${res.status}` };
   } catch (err) {
@@ -778,7 +821,7 @@ export async function generatePostScript(postId) {
 
 export async function generatePostVideo(postId, scenes = [], baseText = null) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/generate-video`, {
+    const res = await authFetch(`${API_BASE}/posts/${postId}/generate-video`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ script_scenes: scenes.length ? scenes : null, base_text: baseText })
@@ -792,7 +835,7 @@ export async function generatePostVideo(postId, scenes = [], baseText = null) {
 
 export async function getVideoTemplatesAndStatus() {
   try {
-    const res = await fetch(`${API_BASE}/videos/templates`);
+    const res = await authFetch(`${API_BASE}/videos/templates`);
     return res.ok ? await res.json() : null;
   } catch {
     return null;
@@ -801,7 +844,7 @@ export async function getVideoTemplatesAndStatus() {
 
 export async function generateVideoScriptV31(payload) {
   try {
-    const res = await fetch(`${API_BASE}/videos/script`, {
+    const res = await authFetch(`${API_BASE}/videos/script`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -815,7 +858,7 @@ export async function generateVideoScriptV31(payload) {
 
 export async function generateVideoSceneVisuals(payload) {
   try {
-    const res = await fetch(`${API_BASE}/videos/scenes/generate-visual`, {
+    const res = await authFetch(`${API_BASE}/videos/scenes/generate-visual`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -834,7 +877,7 @@ export async function uploadVideoStudioMedia(file, mediaKind = 'scene_media', ca
     formData.append('media_kind', mediaKind);
     if (campaignId) formData.append('campaign_id', campaignId);
     formData.append('rights_confirmed', rightsConfirmed ? 'true' : 'false');
-    const res = await fetch(`${API_BASE}/videos/upload-media`, {
+    const res = await authFetch(`${API_BASE}/videos/upload-media`, {
       method: 'POST',
       body: formData
     });
@@ -847,7 +890,7 @@ export async function uploadVideoStudioMedia(file, mediaKind = 'scene_media', ca
 
 export async function assembleVideoV31(payload) {
   try {
-    const res = await fetch(`${API_BASE}/videos/assemble`, {
+    const res = await authFetch(`${API_BASE}/videos/assemble`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -861,7 +904,7 @@ export async function assembleVideoV31(payload) {
 
 export async function generateVideoAiClip2B(payload) {
   try {
-    const res = await fetch(`${API_BASE}/videos/ai-clip`, {
+    const res = await authFetch(`${API_BASE}/videos/ai-clip`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -877,7 +920,7 @@ export async function getVideoJobs(params = {}) {
   try {
     const clean = Object.fromEntries(Object.entries(params).filter(([, v]) => v !== null && v !== undefined && v !== ''));
     const qs = new URLSearchParams(clean).toString();
-    const res = await fetch(`${API_BASE}/videos/jobs${qs ? `?${qs}` : ''}`);
+    const res = await authFetch(`${API_BASE}/videos/jobs${qs ? `?${qs}` : ''}`);
     return res.ok ? await res.json() : [];
   } catch {
     return [];
@@ -886,7 +929,7 @@ export async function getVideoJobs(params = {}) {
 
 export async function auditKocVideo(formData) {
   try {
-    const res = await fetch(`${API_BASE}/video/audit-koc`, {
+    const res = await authFetch(`${API_BASE}/video/audit-koc`, {
       method: 'POST',
       body: formData
     });
@@ -895,18 +938,26 @@ export async function auditKocVideo(formData) {
   } catch (err) { return { error: true, detail: err.message }; }
 }
 
-export async function publishPostNow(postId) {
+export async function publishPostNow(postId, targetPlatform = null) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/publish-now`, {
-      method: 'POST'
-    });
-    return res.ok ? await res.json() : null;
-  } catch (err) { return null; }
+    const opts = {
+      method: 'POST',
+      headers: targetPlatform ? { 'Content-Type': 'application/json' } : {},
+      body: targetPlatform ? JSON.stringify({ target_platform: targetPlatform }) : undefined,
+    };
+    const res = await authFetch(`${API_BASE}/posts/${postId}/publish-now`, opts);
+    const data = await res.json().catch(() => ({}));
+    return res.ok
+      ? data
+      : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message || 'Không kết nối được backend.' };
+  }
 }
 
 export async function syncPostMetrics(postId) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/sync-metrics`, {
+    const res = await authFetch(`${API_BASE}/posts/${postId}/sync-metrics`, {
       method: 'POST'
     });
     return res.ok ? await res.json() : null;
@@ -915,7 +966,7 @@ export async function syncPostMetrics(postId) {
 
 export async function submitPostFeedback(postId, data) {
   try {
-    const res = await fetch(`${API_BASE}/posts/${postId}/feedback`, {
+    const res = await authFetch(`${API_BASE}/posts/${postId}/feedback`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(data)
@@ -934,7 +985,7 @@ export async function fetchBrandMemory(brandId = null, filters = {}) {
     if (filters.top_k) params.set('top_k', String(filters.top_k));
     const qs = params.toString();
     const url = qs ? `${API_BASE}/brand-memory?${qs}` : `${API_BASE}/brand-memory`;
-    const res = await fetch(url);
+    const res = await authFetch(url);
     return res.ok ? await res.json() : [];
   } catch (err) { return []; }
 }
@@ -942,7 +993,7 @@ export async function fetchBrandMemory(brandId = null, filters = {}) {
 export async function deleteBrandMemory(memoryId, userRole = '') {
   try {
     const extra = userRole ? { 'X-User-Role': userRole } : {};
-    const res = await fetch(`${API_BASE}/brand-memory/${memoryId}`, {
+    const res = await authFetch(`${API_BASE}/brand-memory/${memoryId}`, {
       method: 'DELETE',
       credentials: 'include',
       headers: getAuthHeaders(extra),
@@ -958,7 +1009,7 @@ export async function deleteBrandMemory(memoryId, userRole = '') {
 
 export async function fetchVideoAuditReport(reportId) {
   try {
-    const res = await fetch(`${API_BASE}/video/audit-koc/${reportId}`);
+    const res = await authFetch(`${API_BASE}/video/audit-koc/${reportId}`);
     return res.ok ? await res.json() : null;
   } catch (err) { return null; }
 }
@@ -969,7 +1020,7 @@ export async function fetchVideoAuditReport(reportId) {
 
 export async function getMarketResearchProviders() {
   try {
-    const res = await fetch(`${API_BASE}/market-reports/providers`);
+    const res = await authFetch(`${API_BASE}/market-reports/providers`);
     return res.ok ? await res.json() : null;
   } catch (err) { return null; }
 }
@@ -980,21 +1031,21 @@ export async function listMarketReports(campaignId = null, status = null) {
     if (campaignId) params.set('campaign_id', String(campaignId));
     if (status) params.set('status', status);
     const qs = params.toString();
-    const res = await fetch(qs ? `${API_BASE}/market-reports?${qs}` : `${API_BASE}/market-reports`);
+    const res = await authFetch(qs ? `${API_BASE}/market-reports?${qs}` : `${API_BASE}/market-reports`);
     return res.ok ? await res.json() : [];
   } catch (err) { return []; }
 }
 
 export async function getMarketReport(reportId) {
   try {
-    const res = await fetch(`${API_BASE}/market-reports/${reportId}`);
+    const res = await authFetch(`${API_BASE}/market-reports/${reportId}`);
     return res.ok ? await res.json() : null;
   } catch (err) { return null; }
 }
 
 export async function saveMarketReportDraft(payload) {
   try {
-    const res = await fetch(`${API_BASE}/market-reports/draft`, {
+    const res = await authFetch(`${API_BASE}/market-reports/draft`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1008,7 +1059,7 @@ export async function uploadMarketResearchDoc(file) {
   const formData = new FormData();
   formData.append('file', file);
   try {
-    const res = await fetch(`${API_BASE}/market-reports/upload-doc`, {
+    const res = await authFetch(`${API_BASE}/market-reports/upload-doc`, {
       method: 'POST',
       body: formData,
     });
@@ -1019,7 +1070,7 @@ export async function uploadMarketResearchDoc(file) {
 
 export async function analyzeMarketReportV31(payload) {
   try {
-    const res = await fetch(`${API_BASE}/market-reports/analyze`, {
+    const res = await authFetch(`${API_BASE}/market-reports/analyze`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1031,7 +1082,7 @@ export async function analyzeMarketReportV31(payload) {
 
 export async function deleteMarketReportApi(reportId) {
   try {
-    const res = await fetch(`${API_BASE}/market-reports/${reportId}`, { method: 'DELETE' });
+    const res = await authFetch(`${API_BASE}/market-reports/${reportId}`, { method: 'DELETE' });
     return res.ok;
   } catch (err) { return false; }
 }
@@ -1042,14 +1093,14 @@ export async function deleteMarketReportApi(reportId) {
 
 export async function getCampaignBuilderMetadata() {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/builder/metadata`);
+    const res = await authFetch(`${API_BASE}/campaigns/builder/metadata`);
     return res.ok ? await res.json() : null;
   } catch (err) { return null; }
 }
 
 export async function suggestCampaignContentMix(objectives) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/builder/suggest-mix`, {
+    const res = await authFetch(`${API_BASE}/campaigns/builder/suggest-mix`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ objectives }),
@@ -1060,7 +1111,7 @@ export async function suggestCampaignContentMix(objectives) {
 
 export async function createCampaignFromBuilder(payload) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/builder/create`, {
+    const res = await authFetch(`${API_BASE}/campaigns/builder/create`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1072,14 +1123,14 @@ export async function createCampaignFromBuilder(payload) {
 
 export async function getCampaignStrategy(campaignId) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy`);
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/strategy`);
     return res.ok ? await res.json() : null;
   } catch (err) { return null; }
 }
 
 export async function saveCampaignStrategyDraft(campaignId, payload) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy/draft`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/strategy/draft`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1091,7 +1142,7 @@ export async function saveCampaignStrategyDraft(campaignId, payload) {
 
 export async function generateCampaignAiPlan(campaignId, payload) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy/plan`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/strategy/plan`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1103,7 +1154,7 @@ export async function generateCampaignAiPlan(campaignId, payload) {
 
 export async function confirmCampaignStrategy(campaignId, payload) {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/strategy/confirm`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/strategy/confirm`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -1113,12 +1164,38 @@ export async function confirmCampaignStrategy(campaignId, payload) {
   } catch (err) { return { error: true, detail: err.message }; }
 }
 
-export async function runCampaignPipeline(campaignId, brandRuleId = 1, numPosts = 5) {
+export async function runCampaignPipeline(campaignId, brandRuleId = 1, numPosts = 5, adStyle = 'auto_mix') {
   try {
-    const res = await fetch(`${API_BASE}/campaigns/${campaignId}/run-pipeline`, {
+    const res = await authFetch(`${API_BASE}/campaigns/${campaignId}/run-pipeline`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ brand_rule_id: brandRuleId, num_posts: numPosts, run_async: false }),
+      body: JSON.stringify({ brand_rule_id: brandRuleId, num_posts: numPosts, ad_style: adStyle, run_async: false }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function rewritePostStyleApi(postId, adStyle = 'branding', customNote = '', brandRuleId = 1, targetChannel = null) {
+  try {
+    const body = { ad_style: adStyle, custom_note: customNote, brand_rule_id: brandRuleId };
+    if (targetChannel) body.target_channel = targetChannel;
+    const res = await authFetch(`${API_BASE}/posts/${postId}/rewrite-style`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) { return { error: true, detail: err.message }; }
+}
+
+export async function aiEditPostApi(postId, payload) {
+  try {
+    const res = await authFetch(`${API_BASE}/posts/${postId}/ai-edit`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
     return res.ok ? data : { error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
@@ -1138,7 +1215,7 @@ export async function fetchAnalyticsDashboard(filters = {}) {
       }
     });
     const qs = params.toString();
-    const res = await fetch(qs ? `${API_BASE}/analytics/dashboard?${qs}` : `${API_BASE}/analytics/dashboard`);
+    const res = await authFetch(qs ? `${API_BASE}/analytics/dashboard?${qs}` : `${API_BASE}/analytics/dashboard`);
     return res.ok ? await res.json() : null;
   } catch (err) {
     return null;
@@ -1147,7 +1224,7 @@ export async function fetchAnalyticsDashboard(filters = {}) {
 
 export async function fetchAiPerformanceInsights(filters = {}) {
   try {
-    const res = await fetch(`${API_BASE}/analytics/ai-insights`, {
+    const res = await authFetch(`${API_BASE}/analytics/ai-insights`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(filters || {}),
@@ -1165,7 +1242,7 @@ export async function importPerformanceCsv(file, campaignId = null, sourceLabel 
   if (campaignId) formData.append('campaign_id', String(campaignId));
   formData.append('source_label', sourceLabel || 'csv_import');
   try {
-    const res = await fetch(`${API_BASE}/analytics/import-csv`, {
+    const res = await authFetch(`${API_BASE}/analytics/import-csv`, {
       method: 'POST',
       body: formData,
     });
@@ -1187,7 +1264,7 @@ export async function fetchPublishedMetrics(params = {}) {
     if (params.platform && params.platform !== 'all') clean.set('platform', params.platform);
     if (params.exclude_simulated) clean.set('exclude_simulated', 'true');
     const qs = clean.toString();
-    const res = await fetch(qs ? `${API_BASE}/published-metrics?${qs}` : `${API_BASE}/published-metrics`, {
+    const res = await authFetch(qs ? `${API_BASE}/published-metrics?${qs}` : `${API_BASE}/published-metrics`, {
       credentials: 'include',
       headers: getAuthHeaders(),
     });
@@ -1203,7 +1280,7 @@ export async function fetchPublishedMetrics(params = {}) {
 
 export async function pollBackgroundJob(jobKey) {
   try {
-    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobKey)}`, {
+    const res = await authFetch(`${API_BASE}/jobs/${encodeURIComponent(jobKey)}`, {
       credentials: 'include',
       headers: getAuthHeaders(),
     });
@@ -1215,7 +1292,7 @@ export async function pollBackgroundJob(jobKey) {
 
 export async function cancelBackgroundJob(jobKey) {
   try {
-    const res = await fetch(`${API_BASE}/jobs/${encodeURIComponent(jobKey)}/cancel`, {
+    const res = await authFetch(`${API_BASE}/jobs/${encodeURIComponent(jobKey)}/cancel`, {
       method: 'POST',
       credentials: 'include',
       headers: getAuthHeaders(),
@@ -1238,6 +1315,92 @@ export async function waitForBackgroundJob(jobKey, onProgress = null, { interval
     await new Promise(r => setTimeout(r, intervalMs));
   }
   return { error: true, detail: 'Hết thời gian chờ tác vụ nền (timeout).' };
+}
+
+// ============================================================
+// === v3.3: CHANNEL PUBLISHERS (FANPAGE / WORDPRESS / WEBHOOK) ===
+// ============================================================
+
+export async function fetchChannelsStatus() {
+  try {
+    const res = await authFetch(`${API_BASE}/channels/status`);
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function saveChannelConfigApi(payload) {
+  try {
+    const res = await authFetch(`${API_BASE}/channels/config`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok
+      ? data
+      : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
+}
+
+export async function testChannelConnectionApi(channel, overrides = {}) {
+  try {
+    const res = await authFetch(`${API_BASE}/channels/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel, overrides }),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok
+      ? data
+      : { ok: false, error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { ok: false, error: true, detail: err.message };
+  }
+}
+
+export async function fetchDatabaseConfig() {
+  try {
+    const res = await authFetch(`${API_BASE}/config/database`);
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function testDatabaseConfigApi(payload) {
+  try {
+    const res = await authFetch(`${API_BASE}/config/database/test`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok
+      ? data
+      : { ok: false, error: true, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { ok: false, error: true, detail: err.message };
+  }
+}
+
+export async function saveDatabaseConfigApi(payload) {
+  try {
+    const res = await authFetch(`${API_BASE}/config/database`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+    const data = await res.json().catch(() => ({}));
+    return res.ok
+      ? data
+      : { error: true, status: res.status, detail: _extractErrorText(data.detail, `HTTP ${res.status}`) };
+  } catch (err) {
+    return { error: true, detail: err.message };
+  }
 }
 
 

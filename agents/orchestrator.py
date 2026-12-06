@@ -29,6 +29,121 @@ from database.crud import (
 logger = logging.getLogger("AgentOrchestrator")
 
 
+def enrich_brief_and_insights_from_db(
+    conn,
+    campaign_id: Optional[int],
+    brand_rule_id: int = 1,
+) -> tuple:
+    """Helper dùng chung cho Orchestrator & API viết lại 1 bài theo phong cách: nạp đầy đủ brief, market report & strategy thật."""
+    brief = dict(get_campaign_by_id(conn, campaign_id) or {}) if campaign_id else {}
+    brand_rule = dict(get_brand_rule_by_id(conn, brand_rule_id) or {})
+    if not brand_rule:
+        brand_rule = {"id": brand_rule_id, "forbidden_words": "", "mandatory_keywords": "", "tone_of_voice": ""}
+
+    insights: Dict[str, Any] = {}
+    strat_rec = None
+    linked_mr = None
+    if campaign_id:
+        try:
+            strat_rec = get_campaign_strategy_by_campaign(conn, campaign_id)
+            if strat_rec and strat_rec.get("market_report_id"):
+                linked_mr = get_market_report(conn, int(strat_rec["market_report_id"]))
+        except Exception:
+            pass
+
+    if linked_mr and isinstance(linked_mr.get("report"), dict):
+        insights.update(linked_mr["report"])
+    if linked_mr and isinstance(linked_mr.get("input_payload"), dict):
+        mr_in = linked_mr["input_payload"]
+        biz_in = mr_in.get("business") or {}
+        prod_in = mr_in.get("product") or {}
+        aud_in = mr_in.get("audience") or {}
+        mkt_in = mr_in.get("market") or {}
+        comps_in = mr_in.get("competitors") or []
+        docs_in = mr_in.get("uploaded_docs") or []
+
+        if biz_in.get("brand_name") or biz_in.get("name"):
+            insights["brand_name"] = biz_in.get("brand_name") or biz_in.get("name")
+        if biz_in.get("industry"):
+            insights["industry"] = biz_in["industry"]
+        if biz_in.get("target_market"):
+            insights["target_market"] = biz_in["target_market"]
+        if prod_in.get("name"):
+            insights["product_name"] = prod_in["name"]
+        if prod_in.get("category"):
+            insights["category"] = prod_in["category"]
+        if prod_in.get("ingredients_or_specs") or prod_in.get("description"):
+            insights["product_specs"] = prod_in.get("ingredients_or_specs") or prod_in.get("description")
+        if prod_in.get("benefits"):
+            insights["benefits"] = prod_in["benefits"]
+        if prod_in.get("price"):
+            insights["price"] = prod_in["price"]
+        if prod_in.get("pros"):
+            insights["pros"] = prod_in["pros"]
+        if prod_in.get("cons"):
+            insights["cons"] = prod_in["cons"]
+        if prod_in.get("usp") and not insights.get("usp"):
+            insights["usp"] = prod_in["usp"]
+        if aud_in.get("pain_points"):
+            insights["pain_points"] = aud_in["pain_points"]
+        if aud_in.get("buying_behavior"):
+            insights["buying_behavior"] = aud_in["buying_behavior"]
+        if aud_in.get("barriers"):
+            insights["barriers"] = aud_in["barriers"]
+        if isinstance(aud_in.get("personas"), list) and aud_in["personas"] and not insights.get("target_personas"):
+            insights["target_personas"] = aud_in["personas"]
+        if isinstance(comps_in, list) and comps_in:
+            comp_bits = [
+                f"{cp.get('competing_product') or cp.get('positioning') or 'Sản phẩm thị trường'} "
+                f"(giá {cp.get('price') or 'N/A'}, hạn chế: {cp.get('weaknesses') or 'N/A'})"
+                for cp in comps_in[:4] if isinstance(cp, dict) and cp.get("name")
+            ]
+            if comp_bits:
+                insights["competitors_summary"] = "; ".join(comp_bits)
+        if mkt_in.get("trends"):
+            insights["market_trends"] = mkt_in["trends"]
+        if isinstance(docs_in, list) and docs_in:
+            doc_texts = [
+                str(d.get("extracted_text") or d.get("text") or d.get("preview") or "").strip()
+                for d in docs_in if isinstance(d, dict)
+            ]
+            joined = "\n".join(t for t in doc_texts if t)
+            if joined:
+                insights["source_doc_excerpt"] = joined[:1000]
+
+    if strat_rec and isinstance(strat_rec.get("builder_payload"), dict):
+        bpay = strat_rec["builder_payload"]
+        basic_cfg = bpay.get("basic") or {}
+        aud_cfg = bpay.get("audience") or {}
+        creative_cfg = bpay.get("creative") or {}
+        comp_cfg = bpay.get("compliance") or {}
+        if basic_cfg.get("brand_name"):
+            brief["brand_name"] = basic_cfg["brand_name"]
+            if not insights.get("brand_name"):
+                insights["brand_name"] = basic_cfg["brand_name"]
+        if basic_cfg.get("description"):
+            brief["description"] = basic_cfg["description"]
+        if aud_cfg.get("summary"):
+            insights["audience_summary"] = aud_cfg["summary"]
+        for k_cre in ("big_idea", "slogan", "tone_of_voice", "visual_direction", "cta", "hashtags"):
+            if creative_cfg.get(k_cre):
+                brief[k_cre] = creative_cfg[k_cre]
+        if creative_cfg.get("key_message"):
+            insights["usp"] = creative_cfg["key_message"]
+        if comp_cfg.get("allowed_claims"):
+            brief["allowed_claims"] = comp_cfg["allowed_claims"]
+        if comp_cfg.get("forbidden_words"):
+            brief["forbidden_words"] = comp_cfg["forbidden_words"]
+            base_forb = str(brand_rule.get("forbidden_words") or "").strip()
+            extra = str(comp_cfg["forbidden_words"]).strip()
+            if extra and extra not in base_forb:
+                brand_rule["forbidden_words"] = f"{base_forb}, {extra}".strip(", ")
+        if isinstance(bpay.get("channels"), list) and bpay["channels"]:
+            brief["channel_plans"] = bpay["channels"]
+
+    return brief, insights, brand_rule
+
+
 class AgentOrchestrator:
     def __init__(self, llm_client, db_connection):
         self.llm_client = llm_client
@@ -49,7 +164,8 @@ class AgentOrchestrator:
         campaign_id: int,
         brand_rule_id: int,
         progress_callback: Optional[Callable[[int, int, str], None]] = None,
-        num_posts: int = 5
+        num_posts: int = 5,
+        ad_style: str = "auto_mix",
     ) -> Dict[str, Any]:
         """
         Chạy Pipeline đầy đủ qua 3 Agent tuần tự kết hợp Reflection Loop.
@@ -104,29 +220,112 @@ class AgentOrchestrator:
 
             if linked_market_report and isinstance(linked_market_report.get("report"), dict):
                 insights = dict(linked_market_report["report"])
+                # Trích đầy đủ dữ liệu gốc thật từ form 6 bước (input_payload) để Agent 2 viết cực sát thực tế
+                mr_in = linked_market_report.get("input_payload") or {}
+                biz_in = mr_in.get("business") or {}
+                prod_in = mr_in.get("product") or {}
+                aud_in = mr_in.get("audience") or {}
+                mkt_in = mr_in.get("market") or {}
+                comps_in = mr_in.get("competitors") or []
+                docs_in = mr_in.get("uploaded_docs") or []
+
+                if biz_in.get("brand_name") or biz_in.get("name"):
+                    insights["brand_name"] = biz_in.get("brand_name") or biz_in.get("name")
+                if biz_in.get("industry"):
+                    insights["industry"] = biz_in["industry"]
+                if biz_in.get("target_market"):
+                    insights["target_market"] = biz_in["target_market"]
+                if prod_in.get("name"):
+                    insights["product_name"] = prod_in["name"]
+                if prod_in.get("category"):
+                    insights["category"] = prod_in["category"]
+                if prod_in.get("ingredients_or_specs") or prod_in.get("description"):
+                    insights["product_specs"] = prod_in.get("ingredients_or_specs") or prod_in.get("description")
+                if prod_in.get("benefits"):
+                    insights["benefits"] = prod_in["benefits"]
+                if prod_in.get("price"):
+                    insights["price"] = prod_in["price"]
+                if prod_in.get("pros"):
+                    insights["pros"] = prod_in["pros"]
+                if prod_in.get("cons"):
+                    insights["cons"] = prod_in["cons"]
+                if prod_in.get("usp") and not insights.get("usp"):
+                    insights["usp"] = prod_in["usp"]
+                if aud_in.get("pain_points"):
+                    insights["pain_points"] = aud_in["pain_points"]
+                if aud_in.get("buying_behavior"):
+                    insights["buying_behavior"] = aud_in["buying_behavior"]
+                if aud_in.get("barriers"):
+                    insights["barriers"] = aud_in["barriers"]
+                if isinstance(aud_in.get("personas"), list) and aud_in["personas"] and not insights.get("target_personas"):
+                    insights["target_personas"] = aud_in["personas"]
+                if isinstance(comps_in, list) and comps_in:
+                    comp_bits = []
+                    for cp in comps_in[:4]:
+                        if isinstance(cp, dict) and cp.get("name"):
+                            comp_bits.append(
+                                f"{cp.get('competing_product') or cp.get('positioning') or 'Sản phẩm thị trường'} "
+                                f"(giá {cp.get('price') or 'N/A'}, hạn chế: {cp.get('weaknesses') or 'N/A'})"
+                            )
+                    if comp_bits:
+                        insights["competitors_summary"] = "; ".join(comp_bits)
+                if mkt_in.get("trends"):
+                    insights["market_trends"] = mkt_in["trends"]
+                if isinstance(docs_in, list) and docs_in:
+                    doc_texts = [
+                        str(d.get("extracted_text") or d.get("text") or d.get("preview") or "").strip()
+                        for d in docs_in if isinstance(d, dict)
+                    ]
+                    joined_docs = "\n".join(t for t in doc_texts if t)
+                    if joined_docs:
+                        insights["source_doc_excerpt"] = joined_docs[:1200]
                 self.log(f"✅ Đã tái sử dụng báo cáo Market Analysis có nguồn (#{linked_market_report.get('id')}).")
             else:
                 insights = self.agent1.execute(brief)
 
-            # Bổ sung định hướng từ kế hoạch đã xác nhận (content pillars, key message, kênh) vào insights & brief
+            # Bổ sung định hướng từ kế hoạch đã xác nhận (content pillars, key message, sáng tạo, kênh, tuân thủ) vào insights & brief
             if confirmed_strategy:
                 cplan = confirmed_strategy.get("confirmed_plan") or confirmed_strategy.get("ai_plan") or {}
                 bpay = confirmed_strategy.get("builder_payload") or {}
+                basic_cfg = bpay.get("basic") or {}
+                aud_cfg = bpay.get("audience") or {}
+                creative_cfg = bpay.get("creative") or {}
+                comp_cfg = bpay.get("compliance") or {}
+
                 pillars = [
                     p.get("pillar") if isinstance(p, dict) else str(p)
-                    for p in (cplan.get("content_pillars") or [])
+                    for p in (cplan.get("content_pillars") or creative_cfg.get("content_pillars") or [])
                     if (p.get("pillar") if isinstance(p, dict) else str(p))
                 ]
                 if pillars:
                     insights["recommended_angles"] = pillars
                     insights["communication_angles"] = pillars
-                creative_cfg = bpay.get("creative") or {}
                 if creative_cfg.get("key_message"):
                     insights["usp"] = creative_cfg["key_message"]
                 if cplan.get("overall_strategy", {}).get("summary"):
                     insights["market_summary"] = cplan["overall_strategy"]["summary"]
+                if basic_cfg.get("brand_name") and not insights.get("brand_name"):
+                    insights["brand_name"] = basic_cfg["brand_name"]
+                if aud_cfg.get("summary"):
+                    insights["audience_summary"] = aud_cfg["summary"]
+                if isinstance(aud_cfg.get("selected_personas"), list) and aud_cfg["selected_personas"]:
+                    insights["target_personas"] = aud_cfg["selected_personas"]
+
                 brief = dict(brief)
                 brief["confirmed_plan"] = cplan
+                if basic_cfg.get("brand_name"):
+                    brief["brand_name"] = basic_cfg["brand_name"]
+                if basic_cfg.get("description"):
+                    brief["description"] = basic_cfg["description"]
+                for k_cre in ("big_idea", "slogan", "tone_of_voice", "visual_direction", "cta", "hashtags"):
+                    if creative_cfg.get(k_cre):
+                        brief[k_cre] = creative_cfg[k_cre]
+                if comp_cfg.get("allowed_claims"):
+                    brief["allowed_claims"] = comp_cfg["allowed_claims"]
+                if comp_cfg.get("forbidden_words"):
+                    brief["forbidden_words"] = comp_cfg["forbidden_words"]
+                if isinstance(bpay.get("channels"), list) and bpay["channels"]:
+                    brief["channel_plans"] = bpay["channels"]
                 ch_names = [
                     c.get("channel") for c in (bpay.get("channels") or [])
                     if isinstance(c, dict) and c.get("channel")
@@ -143,7 +342,13 @@ class AgentOrchestrator:
                 progress_callback(2, 4, f"✍️ Agent 2: Đang lập kế hoạch và sáng tạo {num_posts} bài viết cá nhân hóa...")
             self.log("=== BẮT ĐẦU AGENT 2: Campaign Copywriter (Per-Post) ===")
 
-            input_agent2 = {"brief": brief, "insights": insights, "num_posts": num_posts}
+            input_agent2 = {
+                "brief": brief,
+                "insights": insights,
+                "brand_rule": brand_rule,
+                "num_posts": num_posts,
+                "ad_style": (ad_style or "auto_mix").strip().lower(),
+            }
             copywriter_output = self.agent2.execute(input_agent2)
             self.checkpoint["agent2_output"] = copywriter_output
             initial_posts = copywriter_output.get("posts", [])
@@ -199,7 +404,9 @@ class AgentOrchestrator:
                             post=current_post,
                             violations=violations,
                             suggestions=suggestions,
-                            brand_rule=brand_rule
+                            brand_rule=brand_rule,
+                            brief=brief,
+                            insights=insights,
                         )
                         round_num += 1
                     else:
@@ -252,9 +459,13 @@ class AgentOrchestrator:
                     "campaign_id": campaign_id,
                     "stage": post.get("stage", "Launch"),
                     "channel": post.get("channel", "Facebook"),
+                    "format": post.get("format") or "text_post",
+                    "post_kind": post.get("post_kind") or ("paid_ad" if (post.get("ad_meta") or {}).get("is_sponsored") else "organic"),
                     "title": post.get("title", ""),
+                    "hook": post.get("hook") or "",
                     "content": post.get("content", ""),
                     "hashtags": post.get("hashtags", []),
+                    "ad_meta": post.get("ad_meta") if isinstance(post.get("ad_meta"), dict) else {},
                     "scheduled_date": post.get("scheduled_date", brief.get("start_date")),
                     "media_url": media_url
                 })

@@ -180,8 +180,52 @@ def create_post(conn, campaign_id: int, stage: str,
         cursor.close()
 
 
+def _normalize_post_hashtags_list(raw: Any) -> List[str]:
+    """Chuẩn hóa cột hashtags (PG TEXT[] hoặc SQLite JSON string) thành list[str]."""
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    if isinstance(raw, str) and raw.strip():
+        txt = raw.strip()
+        if txt.startswith("["):
+            try:
+                parsed = json.loads(txt)
+                if isinstance(parsed, list):
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+            except Exception:
+                pass
+        if txt.startswith("{") and txt.endswith("}"):
+            inner = txt[1:-1].strip()
+            if not inner:
+                return []
+            return [p.strip().strip('"') for p in inner.split(",") if p.strip().strip('"')]
+        return [tok.strip() for tok in txt.replace(",", " ").split() if tok.strip().startswith("#")]
+    return []
+
+
+def _parse_ad_meta(raw: Any) -> Dict[str, Any]:
+    """Parse cột ad_metadata_json thành dict cấu trúc bài quảng cáo thật."""
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def _enrich_post_row(row: Any) -> Dict[str, Any]:
+    d = _row_to_dict(row)
+    if d is not None:
+        d["hashtags"] = _normalize_post_hashtags_list(d.get("hashtags"))
+        d["ad_meta"] = _parse_ad_meta(d.get("ad_metadata_json"))
+    return d
+
+
 def create_posts_bulk(conn, posts: List[Dict[str, Any]]) -> List[int]:
-    """Tạo nhiều bài viết cùng lúc."""
+    """Tạo nhiều bài viết cùng lúc (bảo toàn đầy đủ format, hook, hashtags, ad_metadata_json)."""
     is_pg = _is_pg(conn)
     ids = []
     cursor = conn.cursor()
@@ -189,29 +233,78 @@ def create_posts_bulk(conn, posts: List[Dict[str, Any]]) -> List[int]:
         for post in posts:
             scheduled = post.get("scheduled_date")
             title = post.get("title", "")
+            hook = (post.get("hook") or "").strip() or None
             content = post.get("content", "")
             channel = post.get("channel", "Facebook")
             stage = post.get("stage", "Teaser")
+            fmt = (post.get("format") or "text_post").strip()
+            tags_list = _normalize_post_hashtags_list(post.get("hashtags"))
+            ad_meta = post.get("ad_meta") if isinstance(post.get("ad_meta"), dict) else {}
+            ad_meta_json = json.dumps(ad_meta, ensure_ascii=False) if ad_meta else None
+            post_kind = (post.get("post_kind") or ("paid_ad" if ad_meta.get("is_sponsored") else "organic")).strip()
             camp_id = post["campaign_id"]
             media_url = post.get("media_url")
-            
+
             if is_pg:
-                cursor.execute(
-                    """INSERT INTO campaign_posts 
-                       (campaign_id, stage, channel, title, content, scheduled_date, media_url)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s)
-                       RETURNING id""",
-                    (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url)
-                )
-                row = cursor.fetchone()
+                try:
+                    cursor.execute("SAVEPOINT sp_post_insert")
+                    cursor.execute(
+                        """INSERT INTO campaign_posts
+                           (campaign_id, stage, channel, title, content, scheduled_date, media_url, format, hook, hashtags, ad_metadata_json, post_kind)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                           RETURNING id""",
+                        (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url, fmt, hook, tags_list, ad_meta_json, post_kind)
+                    )
+                    row = cursor.fetchone()
+                    cursor.execute("RELEASE SAVEPOINT sp_post_insert")
+                except Exception:
+                    cursor.execute("ROLLBACK TO SAVEPOINT sp_post_insert")
+                    try:
+                        cursor.execute("SAVEPOINT sp_post_insert_v2")
+                        cursor.execute(
+                            """INSERT INTO campaign_posts
+                               (campaign_id, stage, channel, title, content, scheduled_date, media_url, format, hook, hashtags)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                               RETURNING id""",
+                            (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url, fmt, hook, tags_list)
+                        )
+                        row = cursor.fetchone()
+                        cursor.execute("RELEASE SAVEPOINT sp_post_insert_v2")
+                    except Exception:
+                        cursor.execute("ROLLBACK TO SAVEPOINT sp_post_insert_v2")
+                        cursor.execute(
+                            """INSERT INTO campaign_posts
+                               (campaign_id, stage, channel, title, content, scheduled_date, media_url)
+                               VALUES (%s, %s, %s, %s, %s, %s, %s)
+                               RETURNING id""",
+                            (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url)
+                        )
+                        row = cursor.fetchone()
                 ids.append(row["id"] if isinstance(row, dict) else row[0])
             else:
-                cursor.execute(
-                    """INSERT INTO campaign_posts 
-                       (campaign_id, stage, channel, title, content, scheduled_date, media_url)
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                    (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url)
-                )
+                tags_json = json.dumps(tags_list, ensure_ascii=False)
+                try:
+                    cursor.execute(
+                        """INSERT INTO campaign_posts
+                           (campaign_id, stage, channel, title, content, scheduled_date, media_url, format, hook, hashtags, ad_metadata_json, post_kind)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url, fmt, hook, tags_json, ad_meta_json, post_kind)
+                    )
+                except Exception:
+                    try:
+                        cursor.execute(
+                            """INSERT INTO campaign_posts
+                               (campaign_id, stage, channel, title, content, scheduled_date, media_url, format, hook, hashtags)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url, fmt, hook, tags_json)
+                        )
+                    except Exception:
+                        cursor.execute(
+                            """INSERT INTO campaign_posts
+                               (campaign_id, stage, channel, title, content, scheduled_date, media_url)
+                               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                            (camp_id, stage, channel, title, content, scheduled if scheduled else None, media_url)
+                        )
                 ids.append(cursor.lastrowid)
         conn.commit()
         return ids
@@ -220,28 +313,54 @@ def create_posts_bulk(conn, posts: List[Dict[str, Any]]) -> List[int]:
 
 
 def get_posts_by_campaign(conn, campaign_id: int) -> List[Dict[str, Any]]:
-    """Lấy danh sách bài viết theo chiến dịch."""
+    """Lấy danh sách bài viết đang hoạt động (loại bỏ bài đã soft-delete) theo chiến dịch."""
     is_pg = _is_pg(conn)
     param_ph = "%s" if is_pg else "?"
     cursor = conn.cursor()
     try:
-        cursor.execute(
-            f"SELECT * FROM campaign_posts WHERE campaign_id = {param_ph} ORDER BY scheduled_date ASC, id ASC",
-            (campaign_id,)
-        )
-        rows = cursor.fetchall()
-        return [_row_to_dict(r) for r in rows]
+        cond = "COALESCE(is_deleted, FALSE) = FALSE" if is_pg else "COALESCE(is_deleted, 0) = 0"
+        try:
+            if is_pg:
+                cursor.execute("SAVEPOINT sp_get_camp_posts")
+            cursor.execute(
+                f"SELECT * FROM campaign_posts WHERE campaign_id = {param_ph} AND {cond} ORDER BY scheduled_date ASC, id ASC",
+                (campaign_id,)
+            )
+            rows = cursor.fetchall()
+            if is_pg:
+                cursor.execute("RELEASE SAVEPOINT sp_get_camp_posts")
+        except Exception:
+            if is_pg:
+                cursor.execute("ROLLBACK TO SAVEPOINT sp_get_camp_posts")
+            cursor.execute(
+                f"SELECT * FROM campaign_posts WHERE campaign_id = {param_ph} ORDER BY scheduled_date ASC, id ASC",
+                (campaign_id,)
+            )
+            rows = cursor.fetchall()
+        return [_enrich_post_row(r) for r in rows]
     finally:
         cursor.close()
 
 
 def get_all_posts(conn) -> List[Dict[str, Any]]:
-    """Lấy danh sách tất cả bài viết trong toàn bộ hệ thống."""
+    """Lấy danh sách tất cả bài viết đang hoạt động (loại bỏ bài đã soft-delete)."""
+    is_pg = _is_pg(conn)
     cursor = conn.cursor()
     try:
-        cursor.execute("SELECT * FROM campaign_posts ORDER BY scheduled_date ASC, id ASC")
-        rows = cursor.fetchall()
-        return [_row_to_dict(r) for r in rows]
+        cond = "COALESCE(is_deleted, FALSE) = FALSE" if is_pg else "COALESCE(is_deleted, 0) = 0"
+        try:
+            if is_pg:
+                cursor.execute("SAVEPOINT sp_get_all_posts")
+            cursor.execute(f"SELECT * FROM campaign_posts WHERE {cond} ORDER BY scheduled_date ASC, id ASC")
+            rows = cursor.fetchall()
+            if is_pg:
+                cursor.execute("RELEASE SAVEPOINT sp_get_all_posts")
+        except Exception:
+            if is_pg:
+                cursor.execute("ROLLBACK TO SAVEPOINT sp_get_all_posts")
+            cursor.execute("SELECT * FROM campaign_posts ORDER BY scheduled_date ASC, id ASC")
+            rows = cursor.fetchall()
+        return [_enrich_post_row(r) for r in rows]
     finally:
         cursor.close()
 
@@ -254,27 +373,70 @@ def get_post_by_id(conn, post_id: int) -> Optional[Dict[str, Any]]:
     try:
         cursor.execute(f"SELECT * FROM campaign_posts WHERE id = {param_ph}", (post_id,))
         row = cursor.fetchone()
-        return _row_to_dict(row)
+        return _enrich_post_row(row) if row else None
     finally:
         cursor.close()
 
 
-def update_post_content(conn, post_id: int, title: str, content: str, media_url: str = None) -> bool:
-    """Cập nhật tiêu đề, nội dung và hình ảnh bài viết."""
+def update_post_content(
+    conn,
+    post_id: int,
+    title: str,
+    content: str,
+    media_url: Optional[str] = None,
+    hook: Optional[str] = None,
+    hashtags: Optional[List[str]] = None,
+    ad_meta: Optional[Dict[str, Any]] = None,
+    post_kind: Optional[str] = None,
+    disclosure_label: Optional[str] = None,
+) -> bool:
+    """Cập nhật tiêu đề, nội dung, media và bộ cấu trúc bài quảng cáo (hook, hashtags, ad_meta)."""
     is_pg = _is_pg(conn)
     param_ph = "%s" if is_pg else "?"
     cursor = conn.cursor()
     try:
+        sets = [f"title = {param_ph}", f"content = {param_ph}"]
+        params: List[Any] = [title, content]
         if media_url is not None:
-            cursor.execute(
-                f"UPDATE campaign_posts SET title = {param_ph}, content = {param_ph}, media_url = {param_ph} WHERE id = {param_ph}",
-                (title, content, media_url, post_id)
-            )
-        else:
-            cursor.execute(
-                f"UPDATE campaign_posts SET title = {param_ph}, content = {param_ph} WHERE id = {param_ph}",
-                (title, content, post_id)
-            )
+            sets.append(f"media_url = {param_ph}")
+            params.append(media_url)
+        if hook is not None:
+            sets.append(f"hook = {param_ph}")
+            params.append(hook)
+        if hashtags is not None:
+            norm_tags = _normalize_post_hashtags_list(hashtags)
+            sets.append(f"hashtags = {param_ph}")
+            params.append(norm_tags if is_pg else json.dumps(norm_tags, ensure_ascii=False))
+        if ad_meta is not None:
+            sets.append(f"ad_metadata_json = {param_ph}")
+            params.append(json.dumps(ad_meta, ensure_ascii=False))
+        if post_kind is not None:
+            sets.append(f"post_kind = {param_ph}")
+            params.append(post_kind)
+        if disclosure_label is not None:
+            sets.append(f"disclosure_label = {param_ph}")
+            params.append(disclosure_label)
+
+        params.append(post_id)
+        try:
+            if is_pg:
+                cursor.execute("SAVEPOINT sp_post_upd")
+            cursor.execute(f"UPDATE campaign_posts SET {', '.join(sets)} WHERE id = {param_ph}", tuple(params))
+            if is_pg:
+                cursor.execute("RELEASE SAVEPOINT sp_post_upd")
+        except Exception:
+            if is_pg:
+                cursor.execute("ROLLBACK TO SAVEPOINT sp_post_upd")
+            if media_url is not None:
+                cursor.execute(
+                    f"UPDATE campaign_posts SET title = {param_ph}, content = {param_ph}, media_url = {param_ph} WHERE id = {param_ph}",
+                    (title, content, media_url, post_id)
+                )
+            else:
+                cursor.execute(
+                    f"UPDATE campaign_posts SET title = {param_ph}, content = {param_ph} WHERE id = {param_ph}",
+                    (title, content, post_id)
+                )
         conn.commit()
         return cursor.rowcount > 0
     finally:

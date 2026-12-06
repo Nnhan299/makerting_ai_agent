@@ -177,7 +177,11 @@ class LLMClient:
             generation_config=generation_config
         )
 
-        response = model.generate_content(user_prompt, request_options={"timeout": 20})
+        timeout_sec = max(15, int(os.getenv("GEMINI_TIMEOUT_SEC", "28")))
+        response = model.generate_content(
+            user_prompt,
+            request_options={"timeout": timeout_sec, "retry": None},
+        )
         self._record_usage(response, model_name)
         if not response or not hasattr(response, "text"):
             # Kiểm tra candidate text nếu có

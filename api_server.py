@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 from pydantic import BaseModel
 from fastapi import FastAPI, HTTPException, Query, Body, File, UploadFile, Form, BackgroundTasks, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 logger = logging.getLogger("api_server")
@@ -23,10 +23,17 @@ logger = logging.getLogger("api_server")
 # Đảm bảo import được module database
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from database.connection import get_connection, get_db_type, is_postgres_available
+from database.connection import (
+    get_connection,
+    get_db_type,
+    is_postgres_available,
+    get_database_diagnostics,
+    test_postgres_connection,
+    reconnect_database,
+)
 import database.crud as crud
 from agents.dynamic_market_analyzer import analyze_swot, analyze_competitors, analyze_stp
-from utils.llm_client import LLMClient, LLMUnavailableError
+from utils.llm_client import LLMClient
 from utils.auth import (
     AUTH_COOKIE_NAME,
     AuthTokenError,
@@ -102,8 +109,8 @@ app.add_middleware(
     allow_headers=["Authorization", "Content-Type", "X-User-Role", "X-User-Id", "Accept"],
 )
 
-# Khởi tạo thư mục lưu media (phục vụ qua endpoint có kiểm tra bảo mật thay vì StaticFiles mở công khai)
-os.makedirs("media", exist_ok=True)
+# Khởi tạo thư mục lưu media (hỗ trợ AURAAI_DATA_DIR / MEDIA_DIR khi chạy bản Desktop đóng gói)
+os.makedirs(os.path.abspath(os.getenv("MEDIA_DIR", "media")), exist_ok=True)
 os.makedirs(UPLOAD_KOC_DIR, exist_ok=True)
 
 
@@ -278,101 +285,113 @@ def serve_protected_media(file_path: str, request: Request):
 # ============================================================
 
 def seed_pureglow_if_needed():
-    """Kiểm tra và tự động khởi tạo dữ liệu mẫu Serum PureGlow 2026 nếu chưa có trong DB."""
+    """Kiểm tra và tự động khởi tạo tài khoản mặc định, Brand Rules & dữ liệu mẫu khi DB mới trống."""
     try:
         conn = get_connection()
-        camps = crud.get_all_campaigns(conn)
-        has_pureglow = any("PureGlow" in (c.get("name") or "") for c in camps)
-        
-        if not has_pureglow:
-            print("[API] Seeding Serum PureGlow 2026 into database...")
-            camp_id = crud.create_campaign(
-                conn,
-                name="Serum PureGlow 2026",
-                product_name="Serum Niacinamide 10% + Ceramide Duo",
-                target_audience="Phụ nữ 25-35 • Da nhạy cảm, mong muốn phục hồi hàng rào ẩm",
-                budget="$15,000 USD",
-                channels="Facebook, TikTok, Instagram",
-                start_date="2026-10-10",
-                end_date="2026-11-10"
-            )
-            crud.update_campaign_status(conn, camp_id, "In-Progress")
-            
-            # Seed 12 omnichannel posts
-            sample_posts = [
-                {
-                    "campaign_id": camp_id,
-                    "stage": "Teaser",
-                    "channel": "TikTok",
-                    "title": "Đánh thức làn da căng bóng chuẩn thủy tinh chỉ sau 14 ngày",
-                    "content": "✨ Đánh thức làn da căng bóng chuẩn thủy tinh chỉ sau 14 ngày cùng Siêu Tinh Chất Phục Hồi PureGlow Serum 2026! Công thức Niacinamide 10% kết hợp Ceramide tinh khiết giúp củng cố hàng rào ẩm tự nhiên.",
-                    "scheduled_date": "2026-10-13",
-                    "media_url": "https://images.unsplash.com/photo-1620916566398-39f1143ab7be?w=600&auto=format&fit=crop&q=80"
-                },
-                {
-                    "campaign_id": camp_id,
-                    "stage": "Teaser",
-                    "channel": "Facebook",
-                    "title": "Hé lộ thành phần Niacinamide 10% + Zinc Duo",
-                    "content": "Thời tiết giao mùa khiến da bạn khô ráp, mẩn đỏ và căng rát? Đừng bỏ qua những tín hiệu cảnh báo này. Cùng PureGlow khám phá công thức cấp ẩm đa tầng.",
-                    "scheduled_date": "2026-10-14",
-                    "media_url": "https://images.unsplash.com/photo-1556228720-195a672e8a03?w=600&auto=format&fit=crop&q=80"
-                },
-                {
-                    "campaign_id": camp_id,
-                    "stage": "Teaser",
-                    "channel": "TikTok",
-                    "title": "Serum Glow & Kháng Viêm Dịu Nhẹ Cho Da Nhạy Cảm",
-                    "content": "Da nhạy cảm cần sự chăm sóc đặc biệt. Trải nghiệm cảm giác nhẹ tênh ngay sau khi thoa với công nghệ Micro-Drop độc quyền.",
-                    "scheduled_date": "2026-10-15",
-                    "media_url": "https://images.unsplash.com/photo-1512290900672-1f41e57c66d8?w=600&auto=format&fit=crop&q=80"
-                },
-                {
-                    "campaign_id": camp_id,
-                    "stage": "Launch",
-                    "channel": "Instagram",
-                    "title": "Carousel: Routine 7 ngày phục hồi màng ẩm chuyên sâu",
-                    "content": "Khám phá bí mật phức hợp B5 + HA Nano đa tầng. Serum PureGlow mang lại hiệu quả thẩm thấu sâu đến tầng trung bì nhờ công nghệ Nano tiên tiến.",
-                    "scheduled_date": "2026-10-16",
-                    "media_url": "https://images.unsplash.com/photo-1522337360788-8b13dee7a37e?w=600&auto=format&fit=crop&q=80"
-                },
-                {
-                    "campaign_id": camp_id,
-                    "stage": "Launch",
-                    "channel": "TikTok",
-                    "title": "KOC Unboxing Box Quà Hạn Giờ 100 Suất Ra Mắt",
-                    "content": "Chỉ còn 48H: Nhận ngay quà tặng trải nghiệm giới hạn cho 100 đơn hàng đầu tiên trong tuần lễ ra mắt chính thức!",
-                    "scheduled_date": "2026-10-17",
-                    "media_url": "https://images.unsplash.com/photo-1556228720-195a672e8a03?w=600&auto=format&fit=crop&q=80"
-                }
-            ]
-            post_ids = crud.create_posts_bulk(conn, sample_posts)
-            
-            # Thêm audit logs
-            for pid in post_ids:
-                crud.create_audit_log(
+        try:
+            # 1. Tạo tài khoản mặc định nếu bảng users hoàn toàn trống (hữu ích cho bản Desktop cài mới)
+            existing_users = crud.get_all_users(conn)
+            if not existing_users:
+                for uname, pwd, fname, email, role in [
+                    ("admin", "admin123", "Quản trị viên AuraAI", "admin@aura.ai", "Admin"),
+                    ("lead", "lead123", "Trưởng nhóm Marketing", "lead@aura.ai", "Marketing Lead"),
+                    ("creator", "creator123", "Chuyên viên Nội dung", "creator@aura.ai", "Content Creator"),
+                ]:
+                    try:
+                        crud.create_user(conn, uname, pwd, fname, email=email, role=role)
+                    except Exception:
+                        pass
+
+            # 2. Tạo Brand Rule trước để bảo đảm khóa ngoại rule_id hợp lệ trên SQLite mới
+            rules = crud.get_all_brand_rules(conn)
+            has_cosmetic_rule = any("Dược" in (r.get("rule_name") or "") for r in rules)
+            default_rule_id = rules[0].get("id") if rules else None
+            if not has_cosmetic_rule:
+                print("[API] Seeding Cosmetic Brand Rule...")
+                default_rule_id = crud.create_brand_rule(
                     conn,
-                    post_id=pid,
-                    rule_id=1,
-                    compliance_score=96.5,
-                    violations_json=[],
-                    suggestions="Bản thảo an toàn chuẩn quy định quảng cáo Dược Mỹ Phẩm 2026."
+                    rule_name="Quy định Dược Mỹ phẩm VN 2026",
+                    forbidden_words="cam kết 100%, chữa khỏi hoàn toàn, đặc trị vĩnh viễn, số 1 Việt Nam, thần dược, trị dứt điểm",
+                    mandatory_keywords="PureGlow, Serum B5, Phục hồi da, Đã kiểm nghiệm da liễu",
+                    tone_of_voice="Chuyên gia & Thân thiện"
                 )
 
-        # Kiểm tra Brand Rules
-        rules = crud.get_all_brand_rules(conn)
-        has_cosmetic_rule = any("Dược" in (r.get("rule_name") or "") for r in rules)
-        if not has_cosmetic_rule:
-            print("[API] Seeding Cosmetic Brand Rule...")
-            crud.create_brand_rule(
-                conn,
-                rule_name="Quy định Dược Mỹ phẩm VN 2026",
-                forbidden_words="cam kết 100%, chữa khỏi hoàn toàn, đặc trị vĩnh viễn, số 1 Việt Nam, thần dược, trị dứt điểm",
-                mandatory_keywords="PureGlow, Serum B5, Phục hồi da, Đã kiểm nghiệm da liễu",
-                tone_of_voice="Chuyên gia & Thân thiện"
-            )
+            # 3. Seed chiến dịch mẫu nếu chưa có
+            camps = crud.get_all_campaigns(conn)
+            has_pureglow = any("PureGlow" in (c.get("name") or "") for c in camps)
+            if not has_pureglow:
+                print("[API] Seeding Serum PureGlow 2026 into database...")
+                camp_id = crud.create_campaign(
+                    conn,
+                    name="Serum PureGlow 2026",
+                    product_name="Serum Niacinamide 10% + Ceramide Duo",
+                    target_audience="Phụ nữ 25-35 • Da nhạy cảm, mong muốn phục hồi hàng rào ẩm",
+                    budget="$15,000 USD",
+                    channels="Facebook, TikTok, Instagram",
+                    start_date="2026-10-10",
+                    end_date="2026-11-10"
+                )
+                crud.update_campaign_status(conn, camp_id, "In-Progress")
 
-        conn.close()
+                sample_posts = [
+                    {
+                        "campaign_id": camp_id,
+                        "stage": "Teaser",
+                        "channel": "TikTok",
+                        "title": "Đánh thức làn da căng bóng chuẩn thủy tinh chỉ sau 14 ngày",
+                        "content": "✨ Đánh thức làn da căng bóng chuẩn thủy tinh chỉ sau 14 ngày cùng Siêu Tinh Chất Phục Hồi PureGlow Serum 2026! Công thức Niacinamide 10% kết hợp Ceramide tinh khiết giúp củng cố hàng rào ẩm tự nhiên.",
+                        "scheduled_date": "2026-10-13",
+                        "media_url": "https://images.unsplash.com/photo-1620916566398-39f1143ab7be?w=600&auto=format&fit=crop&q=80"
+                    },
+                    {
+                        "campaign_id": camp_id,
+                        "stage": "Teaser",
+                        "channel": "Facebook",
+                        "title": "Hé lộ thành phần Niacinamide 10% + Zinc Duo",
+                        "content": "Thời tiết giao mùa khiến da bạn khô ráp, mẩn đỏ và căng rát? Đừng bỏ qua những tín hiệu cảnh báo này. Cùng PureGlow khám phá công thức cấp ẩm đa tầng.",
+                        "scheduled_date": "2026-10-14",
+                        "media_url": "https://images.unsplash.com/photo-1556228720-195a672e8a03?w=600&auto=format&fit=crop&q=80"
+                    },
+                    {
+                        "campaign_id": camp_id,
+                        "stage": "Teaser",
+                        "channel": "TikTok",
+                        "title": "Serum Glow & Kháng Viêm Dịu Nhẹ Cho Da Nhạy Cảm",
+                        "content": "Da nhạy cảm cần sự chăm sóc đặc biệt. Trải nghiệm cảm giác nhẹ tênh ngay sau khi thoa với công nghệ Micro-Drop độc quyền.",
+                        "scheduled_date": "2026-10-15",
+                        "media_url": "https://images.unsplash.com/photo-1512290900672-1f41e57c66d8?w=600&auto=format&fit=crop&q=80"
+                    },
+                    {
+                        "campaign_id": camp_id,
+                        "stage": "Launch",
+                        "channel": "Instagram",
+                        "title": "Carousel: Routine 7 ngày phục hồi màng ẩm chuyên sâu",
+                        "content": "Khám phá bí mật phức hợp B5 + HA Nano đa tầng. Serum PureGlow mang lại hiệu quả thẩm thấu sâu đến tầng trung bì nhờ công nghệ Nano tiên tiến.",
+                        "scheduled_date": "2026-10-16",
+                        "media_url": "https://images.unsplash.com/photo-1522337360788-8b13dee7a37e?w=600&auto=format&fit=crop&q=80"
+                    },
+                    {
+                        "campaign_id": camp_id,
+                        "stage": "Launch",
+                        "channel": "TikTok",
+                        "title": "KOC Unboxing Box Quà Hạn Giờ 100 Suất Ra Mắt",
+                        "content": "Chỉ còn 48H: Nhận ngay quà tặng trải nghiệm giới hạn cho 100 đơn hàng đầu tiên trong tuần lễ ra mắt chính thức!",
+                        "scheduled_date": "2026-10-17",
+                        "media_url": "https://images.unsplash.com/photo-1556228720-195a672e8a03?w=600&auto=format&fit=crop&q=80"
+                    }
+                ]
+                post_ids = crud.create_posts_bulk(conn, sample_posts)
+                for pid in post_ids:
+                    crud.create_audit_log(
+                        conn,
+                        post_id=pid,
+                        rule_id=default_rule_id,
+                        compliance_score=96.5,
+                        violations_json=[],
+                        suggestions="Bản thảo an toàn chuẩn quy định quảng cáo Dược Mỹ Phẩm 2026."
+                    )
+        finally:
+            conn.close()
     except Exception as e:
         print(f"[API] Seed check exception: {e}")
 
@@ -403,9 +422,28 @@ class CampaignUpdateRequest(BaseModel):
 
 class PostUpdateRequest(BaseModel):
     title: Optional[str] = None
+    hook: Optional[str] = None
     content: Optional[str] = None
+    hashtags: Optional[List[str]] = None
+    ad_meta: Optional[Dict[str, Any]] = None
+    post_kind: Optional[str] = None
+    disclosure_label: Optional[str] = None
+    compliance_score: Optional[float] = None
     status: Optional[str] = None
     media_url: Optional[str] = None
+
+class RewritePostStyleRequest(BaseModel):
+    ad_style: str = "branding"
+    target_channel: Optional[str] = None
+    custom_note: Optional[str] = ""
+    brand_rule_id: Optional[int] = 1
+
+class AiEditPostRequest(BaseModel):
+    instruction: str
+    scope: str = "all"
+    ad_style: Optional[str] = "keep"
+    brand_rule_id: Optional[int] = 1
+    current_draft: Optional[Dict[str, Any]] = None
 
 class PostFeedbackRequest(BaseModel):
     feedback_note: Optional[str] = ""
@@ -560,13 +598,14 @@ class LoginRequest(BaseModel):
 
 @app.get("/api/health")
 def get_health():
-    """Kiểm tra tình trạng kết nối DB thời gian thực (PostgreSQL hoặc SQLite)."""
+    """Kiểm tra tình trạng kết nối DB thời gian thực (PostgreSQL hoặc SQLite) kèm lý do nếu rơi về fallback."""
     start = time.time()
     try:
         conn = get_connection()
         db_type = get_db_type(conn)
         latency = round((time.time() - start) * 1000, 2)
         conn.close()
+        diag = get_database_diagnostics()
         return {
             "status": "healthy",
             "db_type": db_type,
@@ -574,6 +613,12 @@ def get_health():
             "latency_ms": latency,
             "engine": "PostgreSQL 16" if db_type == "postgres" else "SQLite 3 Fallback",
             "active_pool": 15 if db_type == "postgres" else 1,
+            "pg_error": diag.get("last_pg_error") if db_type != "postgres" else None,
+            "pg_host": diag.get("pg_host"),
+            "pg_port": diag.get("pg_port"),
+            "pg_db": diag.get("pg_db"),
+            "sqlite_path": diag.get("sqlite_path"),
+            "instance_id": os.getenv("AURAAI_INSTANCE_ID") or None,
             "timestamp": datetime.now().isoformat()
         }
     except Exception as e:
@@ -666,8 +711,9 @@ def create_campaign_endpoint(req: CampaignCreateRequest):
 
 
 @app.delete("/api/campaigns/{campaign_id}")
-def delete_campaign_endpoint(campaign_id: int):
-    """Xóa chiến dịch khỏi DB."""
+def delete_campaign_endpoint(campaign_id: int, request: Request):
+    """Xóa chiến dịch khỏi DB (yêu cầu quyền Admin / Marketing Lead)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
     conn = get_connection()
     try:
         ok = crud.delete_campaign(conn, campaign_id)
@@ -683,7 +729,7 @@ def update_campaign_endpoint(campaign_id: int, req: CampaignUpdateRequest):
     """Cập nhật thông tin chiến dịch (Sửa Brief, đổi ngân sách, status...)."""
     conn = get_connection()
     try:
-        update_data = {k: v for k, v in req.dict().items() if v is not None}
+        update_data = {k: v for k, v in req.model_dump().items() if v is not None}
         if not update_data:
             return {"success": False, "message": "Không có trường nào cần cập nhật."}
         ok = crud.update_campaign(conn, campaign_id, **update_data)
@@ -725,8 +771,9 @@ def list_brand_rules():
 
 
 @app.post("/api/brand-rules")
-def create_brand_rule_endpoint(req: BrandRuleCreateRequest):
-    """Tạo bộ quy tắc mới."""
+def create_brand_rule_endpoint(req: BrandRuleCreateRequest, request: Request):
+    """Tạo bộ quy tắc mới (yêu cầu quyền Admin / Marketing Lead)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
     conn = get_connection()
     try:
         rid = crud.create_brand_rule(
@@ -742,8 +789,9 @@ def create_brand_rule_endpoint(req: BrandRuleCreateRequest):
 
 
 @app.put("/api/brand-rules/{rule_id}")
-def update_brand_rule_endpoint(rule_id: int, body: Dict[str, Any]):
-    """Cập nhật từ cấm và từ khóa của bộ quy tắc."""
+def update_brand_rule_endpoint(rule_id: int, body: Dict[str, Any], request: Request):
+    """Cập nhật từ cấm và từ khóa của bộ quy tắc (yêu cầu quyền Admin / Marketing Lead)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
     conn = get_connection()
     try:
         forbidden = body.get("forbidden_words", [])
@@ -802,11 +850,15 @@ def list_posts(campaign_id: Optional[int] = None):
                 "stage": p.get("stage") or "Teaser",
                 "channel": p.get("channel") or "Facebook",
                 "title": p.get("title") or "Bản thảo bài đăng đa kênh",
+                "hook": p.get("hook") or "",
                 "content": p.get("content") or "",
+                "hashtags": p.get("hashtags") if isinstance(p.get("hashtags"), list) else [],
                 "scheduled_date": str(p.get("scheduled_date") or ""),
                 "status": st,
                 "format": p.get("format") or "text_post",
                 "post_kind": p.get("post_kind") or "organic",
+                "disclosure_label": p.get("disclosure_label") or "",
+                "ad_meta": p.get("ad_meta") if isinstance(p.get("ad_meta"), dict) else {},
                 "compliance_score": score_map.get(int(pid)) if pid is not None else None,
                 "media_url": p.get("media_url") or "",
             })
@@ -821,18 +873,42 @@ def update_post_endpoint(post_id: int, req: PostUpdateRequest):
     conn = get_connection()
     try:
         p_before = crud.get_post_by_id(conn, post_id)
+        if not p_before:
+            raise HTTPException(status_code=404, detail=f"Không tìm thấy bài viết #{post_id}.")
         if req.status:
-            crud.update_post_status(conn, post_id, req.status)
-        if req.title or req.content:
+            allowed_statuses = ("Pending", "Approved", "Rejected", "Published")
+            if req.status not in allowed_statuses:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Trạng thái '{req.status}' không hợp lệ (chỉ nhận: {', '.join(allowed_statuses)}).",
+                )
+            updated_ok = crud.update_post_status(conn, post_id, req.status)
+            if not updated_ok:
+                raise HTTPException(status_code=500, detail=f"Không thể cập nhật trạng thái bài viết #{post_id}.")
+        has_content_patch = any(
+            x is not None for x in (req.title, req.content, req.hook, req.hashtags, req.ad_meta, req.post_kind, req.disclosure_label)
+        )
+        if has_content_patch:
             if p_before:
                 new_title = req.title if req.title is not None else p_before.get("title", "")
                 new_content = req.content if req.content is not None else p_before.get("content", "")
                 new_media = req.media_url if req.media_url is not None else p_before.get("media_url")
-                crud.update_post_content(conn, post_id, new_title, new_content, new_media)
+                crud.update_post_content(
+                    conn,
+                    post_id,
+                    new_title,
+                    new_content,
+                    new_media,
+                    hook=req.hook,
+                    hashtags=req.hashtags,
+                    ad_meta=req.ad_meta,
+                    post_kind=req.post_kind,
+                    disclosure_label=req.disclosure_label,
+                )
 
                 # Human-in-the-Loop: Tự động học nếu nội dung thay đổi đáng kể
                 old_cnt = (p_before.get("content") or "").strip()
-                if new_content and new_content.strip() != old_cnt and len(new_content.strip()) > 20:
+                if req.content and new_content.strip() != old_cnt and len(new_content.strip()) > 20:
                     try:
                         save_brand_memory(
                             brand_id=str(p_before.get("campaign_id", "default")),
@@ -848,7 +924,214 @@ def update_post_endpoint(post_id: int, req: PostUpdateRequest):
         elif req.media_url is not None:
             crud.update_post_media(conn, post_id, req.media_url)
 
-        return {"success": True, "message": f"Đã cập nhật bài viết #{post_id} trong DB."}
+        if req.compliance_score is not None and p_before:
+            try:
+                crud.create_audit_logs_bulk(conn, [{
+                    "post_id": post_id,
+                    "rule_id": 1,
+                    "compliance_score": round(float(req.compliance_score), 1),
+                    "quality_score": 88.0,
+                    "violations_json": [],
+                    "suggestions": "Cập nhật điểm tuân thủ sau chỉnh sửa nội dung.",
+                    "iteration_round": 1,
+                }])
+            except Exception:
+                pass
+
+        return {
+            "success": True,
+            "post_id": post_id,
+            "status": req.status or p_before.get("status") or "Pending",
+            "message": f"Đã cập nhật bài viết #{post_id} trong DB.",
+        }
+    finally:
+        conn.close()
+
+
+@app.get("/api/ad-styles")
+def list_ad_styles_endpoint():
+    """Trả về danh sách phong cách quảng cáo MXH Việt Nam thực chiến hỗ trợ trong Copywriter."""
+    from agents.campaign_copywriter import get_ad_style_catalog
+    return {"styles": get_ad_style_catalog()}
+
+
+@app.post("/api/posts/{post_id}/rewrite-style")
+def rewrite_post_style_endpoint(post_id: int, req: RewritePostStyleRequest):
+    """Viết lại nhanh 1 bài viết theo phong cách quảng cáo MXH cụ thể (Branding, Review thật, POV Trend, Chốt đơn, Minigame)."""
+    from agents.campaign_copywriter import CampaignCopywriterAgent, AD_STYLE_META
+    from agents.brand_auditor import BrandComplianceAuditorAgent
+    from agents.orchestrator import enrich_brief_and_insights_from_db
+
+    style_key = (req.ad_style or "branding").strip().lower()
+    if style_key not in AD_STYLE_META:
+        raise HTTPException(status_code=400, detail=f"Phong cách không hợp lệ: {style_key}")
+
+    conn = get_connection()
+    try:
+        post = crud.get_post_by_id(conn, post_id)
+        if not post:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài viết.")
+
+        camp_id = post.get("campaign_id")
+        brief, insights, brand_rule = enrich_brief_and_insights_from_db(
+            conn, camp_id, req.brand_rule_id or 1
+        )
+        llm = LLMClient(max_retries=2)
+        ag2 = CampaignCopywriterAgent(llm)
+        ag3 = BrandComplianceAuditorAgent(llm)
+
+        prev_meta = post.get("ad_meta") if isinstance(post.get("ad_meta"), dict) else {}
+        effective_channel = (req.target_channel or post.get("channel") or "Facebook").strip()
+        angle = {
+            "angle_name": f"Viết lại phong cách {AD_STYLE_META[style_key]['label']}",
+            "stage": post.get("stage") or "Launch",
+            "channel": effective_channel,
+            "angle_type": AD_STYLE_META[style_key]["label"],
+            "ad_style": style_key,
+            "key_message": insights.get("usp") or post.get("title") or brief.get("product_name") or "",
+            "hook_idea": post.get("hook") or post.get("title") or "",
+            "custom_note": (req.custom_note or "").strip(),
+        }
+        rewritten = ag2.generate_single_post(
+            angle=angle,
+            brief=brief,
+            channel=effective_channel,
+            scheduled_date=str(post.get("scheduled_date") or ""),
+            brand_id=str(camp_id or "default"),
+            insights=insights,
+            brand_rule=brand_rule,
+            ad_style=style_key,
+        )
+        new_meta = dict(prev_meta)
+        if isinstance(rewritten.get("ad_meta"), dict):
+            new_meta.update(rewritten["ad_meta"])
+        new_kind = "paid_ad" if new_meta.get("is_sponsored") else "organic"
+
+        crud.update_post_content(
+            conn,
+            post_id,
+            title=rewritten.get("title") or post.get("title", ""),
+            content=rewritten.get("content") or post.get("content", ""),
+            hook=rewritten.get("hook") or "",
+            hashtags=rewritten.get("hashtags") or [],
+            ad_meta=new_meta,
+            post_kind=new_kind,
+        )
+
+        # Kiểm duyệt nhanh qua Agent 3 & lưu log
+        audit = ag3.audit_single_post(rewritten, brand_rule)
+        try:
+            crud.create_audit_logs_bulk(conn, [{
+                "post_id": post_id,
+                "rule_id": brand_rule.get("id") or 1,
+                "compliance_score": audit.get("compliance_score", 95.0),
+                "quality_score": audit.get("quality_score", 88.0),
+                "violations_json": audit.get("violations", []),
+                "suggestions": audit.get("suggestions", ""),
+                "iteration_round": 1,
+            }])
+        except Exception:
+            pass
+
+        updated = crud.get_post_by_id(conn, post_id) or {}
+        return {
+            "success": True,
+            "fallback_used": bool(rewritten.get("fallback_used")),
+            "post": {
+                "id": post_id,
+                "campaign_id": updated.get("campaign_id"),
+                "stage": updated.get("stage") or "Launch",
+                "channel": updated.get("channel") or "Facebook",
+                "title": updated.get("title") or "",
+                "hook": updated.get("hook") or "",
+                "content": updated.get("content") or "",
+                "hashtags": updated.get("hashtags") or [],
+                "ad_meta": updated.get("ad_meta") or new_meta,
+                "format": updated.get("format") or "text_post",
+                "post_kind": updated.get("post_kind") or new_kind,
+                "disclosure_label": updated.get("disclosure_label") or "",
+                "status": updated.get("status") or "Pending",
+                "scheduled_date": str(updated.get("scheduled_date") or ""),
+                "media_url": updated.get("media_url") or "",
+                "compliance_score": round(float(audit.get("compliance_score", 95.0)), 1),
+            },
+            "audit": audit,
+            "message": f"Đã viết lại bài #{post_id} theo phong cách {AD_STYLE_META[style_key]['label']}!",
+        }
+    finally:
+        conn.close()
+
+
+@app.post("/api/posts/{post_id}/ai-edit")
+def ai_edit_post_endpoint(post_id: int, req: AiEditPostRequest):
+    """Dùng AI chỉnh sửa trực tiếp bản thảo đang có theo yêu cầu tự do của người dùng (trả bản đề xuất + điểm kiểm định để xem trước hoặc lưu)."""
+    from agents.campaign_copywriter import CampaignCopywriterAgent
+    from agents.brand_auditor import BrandComplianceAuditorAgent
+    from agents.orchestrator import enrich_brief_and_insights_from_db
+
+    instruction = (req.instruction or "").strip()
+    if not instruction:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập yêu cầu để AI chỉnh sửa.")
+
+    conn = get_connection()
+    try:
+        post = crud.get_post_by_id(conn, post_id)
+        if not post:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài viết.")
+
+        camp_id = post.get("campaign_id")
+        brief, insights, brand_rule = enrich_brief_and_insights_from_db(
+            conn, camp_id, req.brand_rule_id or 1
+        )
+        # Trộn bản nháp người dùng đang sửa dở trong modal (nếu có) đè lên bản DB
+        draft = dict(post)
+        if isinstance(req.current_draft, dict):
+            for k in ("title", "hook", "content", "hashtags", "channel", "stage"):
+                if req.current_draft.get(k) is not None:
+                    draft[k] = req.current_draft[k]
+            merged_meta = dict(post.get("ad_meta") or {})
+            if isinstance(req.current_draft.get("ad_meta"), dict):
+                merged_meta.update(req.current_draft["ad_meta"])
+            draft["ad_meta"] = merged_meta
+
+        llm = LLMClient(max_retries=2)
+        ag2 = CampaignCopywriterAgent(llm)
+        ag3 = BrandComplianceAuditorAgent(llm)
+
+        res = ag2.edit_post_with_ai(
+            current_draft=draft,
+            instruction=instruction,
+            scope=req.scope or "all",
+            ad_style=req.ad_style or "keep",
+            brief=brief,
+            insights=insights,
+            brand_rule=brand_rule,
+        )
+        proposed_post = res["post"]
+        audit = ag3.audit_single_post(proposed_post, brand_rule)
+
+        return {
+            "success": True,
+            "post_id": post_id,
+            "fallback_used": bool(res.get("fallback_used")),
+            "change_summary": res.get("change_summary", ""),
+            "proposed": {
+                "title": proposed_post.get("title") or "",
+                "hook": proposed_post.get("hook") or "",
+                "content": proposed_post.get("content") or "",
+                "hashtags": proposed_post.get("hashtags") or [],
+                "ad_meta": proposed_post.get("ad_meta") or {},
+                "post_kind": proposed_post.get("post_kind") or "organic",
+                "channel": proposed_post.get("channel") or draft.get("channel") or "Facebook",
+                "stage": proposed_post.get("stage") or draft.get("stage") or "Launch",
+            },
+            "audit": {
+                "compliance_score": round(float(audit.get("compliance_score", 95.0)), 1),
+                "quality_score": round(float(audit.get("quality_score", 88.0)), 1),
+                "violations": audit.get("violations", []),
+                "suggestions": audit.get("suggestions", ""),
+            },
+        }
     finally:
         conn.close()
 
@@ -2472,10 +2755,18 @@ async def audit_koc_video_endpoint(
 
 
 @app.post("/api/posts/{post_id}/publish-now")
-def publish_post_now_endpoint(post_id: int, force: bool = Query(False)):
-    """Xuất bản ngay lập tức bài viết lên Facebook Page/Reels hoặc YouTube Shorts (yêu cầu Approved)."""
+def publish_post_now_endpoint(
+    post_id: int,
+    request: Request,
+    force: bool = Query(False),
+    target_platform: Optional[str] = Query(None),
+    body: Optional[Dict[str, Any]] = Body(default=None),
+):
+    """Xuất bản ngay lập tức bài viết lên Fanpage, YouTube Shorts, WordPress, Webhook hoặc AuraAI Web Portal."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
+    resolved_target = target_platform or (body.get("target_platform") if isinstance(body, dict) else None)
     try:
-        return publish_post_now(post_id, force=force)
+        res = publish_post_now(post_id, force=force, target_platform=resolved_target)
     except PermissionError as pe:
         raise HTTPException(
             status_code=400,
@@ -2483,6 +2774,18 @@ def publish_post_now_endpoint(post_id: int, force: bool = Query(False)):
         )
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
+
+    if not res.get("success", True):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "PUBLISH_FAILED",
+                "message": res.get("error") or "Xuất bản thất bại. Vui lòng kiểm tra cấu hình kênh.",
+                "platform": res.get("platform"),
+                "mode": res.get("mode"),
+            },
+        )
+    return res
 
 
 @app.post("/api/posts/{post_id}/sync-metrics")
@@ -2587,18 +2890,18 @@ def delete_brand_memory_endpoint(
 
 
 @app.post("/api/posts/{post_id}/publish")
-def publish_post_endpoint(post_id: int, force: bool = Query(False)):
-    """Xuất bản bài viết qua bộ điều phối thật (không gán cứng URL PureGlowVN)."""
+def publish_post_endpoint(
+    post_id: int,
+    request: Request,
+    force: bool = Query(False),
+    target_platform: Optional[str] = Query(None),
+    body: Optional[Dict[str, Any]] = Body(default=None),
+):
+    """Xuất bản bài viết qua bộ điều phối đa kênh thật (Fanpage / YouTube / WordPress / Webhook / AuraAI Web)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
+    resolved_target = target_platform or (body.get("target_platform") if isinstance(body, dict) else None)
     try:
-        res = publish_post_now(post_id, force=force)
-        return {
-            "success": res.get("success", True),
-            "post_id": post_id,
-            "status": res.get("status", "Published"),
-            "mode": res.get("mode", "simulated"),
-            "published_at": res.get("published_at", datetime.now().strftime("%H:%M:%S")),
-            "post_url": res.get("post_url", ""),
-        }
+        res = publish_post_now(post_id, force=force, target_platform=resolved_target)
     except PermissionError as pe:
         raise HTTPException(
             status_code=400,
@@ -2606,6 +2909,26 @@ def publish_post_endpoint(post_id: int, force: bool = Query(False)):
         )
     except ValueError as ve:
         raise HTTPException(status_code=404, detail=str(ve))
+
+    if not res.get("success", True):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "PUBLISH_FAILED",
+                "message": res.get("error") or "Xuất bản thất bại.",
+                "platform": res.get("platform"),
+                "mode": res.get("mode"),
+            },
+        )
+    return {
+        "success": True,
+        "post_id": post_id,
+        "platform": res.get("platform", ""),
+        "status": res.get("status", "Published"),
+        "mode": res.get("mode", "simulated"),
+        "published_at": res.get("published_at", datetime.now().strftime("%H:%M:%S")),
+        "post_url": res.get("post_url", ""),
+    }
 
 
 # --- USERS & RBAC ---
@@ -2859,6 +3182,7 @@ class RunPipelineRequest(BaseModel):
     brand_rule_id: Optional[int] = 1
     num_posts: Optional[int] = 5
     run_async: Optional[bool] = False
+    ad_style: Optional[str] = "auto_mix"
 
 class PostFeedbackRequest(BaseModel):
     feedback_note: Optional[str] = ""
@@ -3010,8 +3334,9 @@ def run_compliance_engine(content: str, post_kind: str = "organic",
 # --- Campaign Transition ---
 
 @app.post("/api/campaigns/{campaign_id}/transition")
-def transition_campaign(campaign_id: int, req: TransitionRequest):
-    """Chuyển trạng thái chiến dịch sang trạng thái mới."""
+def transition_campaign(campaign_id: int, req: TransitionRequest, request: Request):
+    """Chuyển trạng thái chiến dịch sang trạng thái mới (yêu cầu quyền Admin / Marketing Lead)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
     allowed = {"Draft", "In-Progress", "Review", "Approved", "Published", "Archived", "Paused"}
     if req.to_status not in allowed:
         raise HTTPException(status_code=400, detail=f"to_status không hợp lệ. Cho phép: {allowed}")
@@ -3343,7 +3668,7 @@ def create_ai_job_endpoint(req: AiJobRequest):
     conn = get_connection()
     try:
         camp_id = req.campaign_id or 1
-        job_id = crud.create_ai_job(conn, agent=req.agent, campaign_id=camp_id, input_data=req.dict())
+        job_id = crud.create_ai_job(conn, agent=req.agent, campaign_id=camp_id, input_data=req.model_dump())
         
         output_data = ""
         llm_used = False
@@ -3491,8 +3816,12 @@ def create_claim_endpoint(product_id: int, req: ProductClaimCreateRequest):
 
 
 @app.post("/api/claims/{claim_id}/approve")
-def approve_claim_endpoint(claim_id: int, req: ClaimApproveRequest):
-    """Phê duyệt claim sản phẩm (Legal Reviewer). Sau khi duyệt, AI mới được phép sử dụng claim này."""
+def approve_claim_endpoint(claim_id: int, req: ClaimApproveRequest, request: Request):
+    """Phê duyệt claim sản phẩm (Legal Reviewer / Compliance Auditor / Lead / Admin)."""
+    _require_roles(
+        request,
+        {"admin", "system admin", "marketing lead", "compliance auditor", "reviewer", "legal reviewer"},
+    )
     conn = get_connection()
     try:
         ok = crud.approve_claim(conn, claim_id, req.approved_by)
@@ -3523,6 +3852,7 @@ def run_campaign_pipeline_endpoint(
         brand_rule_id = (req.brand_rule_id if req else 1) or 1
         num_posts = (req.num_posts if req and req.num_posts else 5)
         run_async = (req.run_async if req else False)
+        ad_style = ((req.ad_style if req and req.ad_style else "auto_mix") or "auto_mix").strip().lower()
 
         rules = crud.get_all_brand_rules(conn)
         if rules and not any(r["id"] == brand_rule_id for r in rules):
@@ -3541,7 +3871,7 @@ def run_campaign_pipeline_endpoint(
             try:
                 llm = LLMClient()
                 orch = AgentOrchestrator(llm, t_conn)
-                res = orch.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts)
+                res = orch.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts, ad_style=ad_style)
                 crud.update_ai_job(
                     t_conn, j_id, "succeeded",
                     output={
@@ -3570,14 +3900,7 @@ def run_campaign_pipeline_endpoint(
         # Chạy đồng bộ (đảm bảo tương thích ngược 100% với test suite hiện có)
         llm_client = LLMClient()
         orchestrator = AgentOrchestrator(llm_client, conn)
-        try:
-            result = orchestrator.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts)
-        except LLMUnavailableError as llm_err:
-            crud.update_ai_job(conn, job_id, "failed", error=str(llm_err))
-            raise HTTPException(
-                status_code=503,
-                detail={"code": "LLM_UNAVAILABLE", "message": str(llm_err)},
-            )
+        result = orchestrator.run_pipeline(campaign_id, brand_rule_id, num_posts=num_posts, ad_style=ad_style)
 
         created_posts = crud.get_posts_by_campaign(conn, campaign_id)
         overall_score = result.get("overall_score", 95)
@@ -3771,8 +4094,9 @@ def get_market_report_endpoint(report_id: int):
 
 
 @app.delete("/api/market-reports/{report_id}")
-def delete_market_report_endpoint(report_id: int):
-    """Xóa một báo cáo hoặc bản nháp Market Analysis."""
+def delete_market_report_endpoint(report_id: int, request: Request):
+    """Xóa một báo cáo hoặc bản nháp Market Analysis (yêu cầu quyền Admin / Marketing Lead)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
     conn = get_connection()
     try:
         ok = crud.delete_market_report(conn, report_id)
@@ -4177,9 +4501,48 @@ def _mask_secret(val: str) -> str:
     return "***"
 
 
+def _resolve_env_file_path() -> str:
+    """Xác định tệp .env ghi cấu hình (ưu tiên AURAAI_DATA_DIR khi chạy bản Desktop đóng gói)."""
+    data_dir = (os.getenv("AURAAI_DATA_DIR") or "").strip()
+    if data_dir:
+        os.makedirs(data_dir, exist_ok=True)
+        return os.path.join(data_dir, ".env")
+    return os.path.join(os.path.dirname(__file__), ".env")
+
+
+def _upsert_env_vars(updates: Dict[str, str]) -> None:
+    """Cập nhật biến môi trường an toàn vào tệp .env (chỉ ghi đĩa khi không ở chế độ TESTING=1)."""
+    if not updates:
+        return
+    for k, v in updates.items():
+        os.environ[k] = v
+    if os.getenv("TESTING") == "1":
+        return
+    env_path = _resolve_env_file_path()
+    try:
+        import re
+        content = ""
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8") as f:
+                content = f.read()
+        for k, v in updates.items():
+            clean_v = str(v).replace("\r", "").replace("\n", "")
+            pattern = rf"^{re.escape(k)}=.*$"
+            if re.search(pattern, content, flags=re.MULTILINE):
+                content = re.sub(pattern, lambda _m, _k=k, _v=clean_v: f"{_k}={_v}", content, flags=re.MULTILINE)
+            else:
+                sep = "" if (not content or content.endswith("\n")) else "\n"
+                content += f"{sep}{k}={clean_v}\n"
+        with open(env_path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception as exc:
+        logger.warning(f"Không thể ghi cấu hình vào {env_path}: {exc}")
+
+
 @app.get("/api/config/api-keys")
-def get_api_keys_config():
+def get_api_keys_config(request: Request):
     """Lấy trạng thái cấu hình khóa API từ biến môi trường backend (luôn che bảo mật, không lộ raw key)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
     key = os.getenv("GEMINI_API_KEY", "").strip()
     cf_acc = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
     cf_tok = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
@@ -4187,16 +4550,23 @@ def get_api_keys_config():
     fb_tok = os.getenv("FB_PAGE_ACCESS_TOKEN", "").strip()
     yt_sec = os.getenv("YT_CLIENT_SECRETS_FILE", "credentials/youtube_client_secrets.json")
     yt_tok = os.getenv("YT_TOKEN_FILE", "credentials/youtube_token.json")
+    wp_url = os.getenv("WP_SITE_URL", "").strip()
+    wp_user = os.getenv("WP_USERNAME", "").strip()
+    wp_pass = os.getenv("WP_APP_PASSWORD", "").strip()
+    wh_url = os.getenv("WEBHOOK_PUBLISH_URL", "").strip()
     return {
         "gemini_api_key_configured": bool(key and not key.startswith("your_")),
         "gemini_api_key_masked": _mask_secret(key),
-        "llm_model": os.getenv("LLM_MODEL", "gemini-3.6-flash"),
+        "llm_model": os.getenv("GEMINI_MODEL") or os.getenv("LLM_MODEL", "gemini-3-flash-preview"),
         "cloudflare_configured": bool(cf_acc and cf_tok),
         "cloudflare_masked": _mask_secret(cf_tok),
         "openai_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
         "fb_configured": bool(fb_id and fb_tok and not fb_tok.startswith("[") and not fb_tok.startswith("your_")),
         "fb_page_id_masked": _mask_secret(fb_id),
         "yt_configured": bool(os.path.exists(yt_tok) or os.path.exists(yt_sec)),
+        "wp_configured": bool(wp_url and wp_user and wp_pass),
+        "wp_site_url": wp_url,
+        "webhook_configured": bool(wh_url.startswith(("http://", "https://"))),
         "max_daily_image_jobs": int(os.getenv("MAX_DAILY_IMAGE_JOBS", "100")),
         "max_daily_video_jobs": int(os.getenv("MAX_DAILY_VIDEO_JOBS", "50")),
     }
@@ -4210,23 +4580,336 @@ def save_api_keys_config(req: ApiKeysConfigRequest, request: Request):
         val = req.gemini_api_key.strip()
         if any(tok in val for tok in ("_MOCK_", "long_lived_token", "your_gemini")):
             raise HTTPException(status_code=400, detail="Không chấp nhận khóa API giả/mẫu.")
-        os.environ["GEMINI_API_KEY"] = val
-        if os.getenv("TESTING") != "1" and "_TEST_" not in val:
-            env_path = os.path.join(os.path.dirname(__file__), ".env")
-            if os.path.exists(env_path):
-                try:
-                    with open(env_path, "r", encoding="utf-8") as f:
-                        content = f.read()
-                    import re
-                    if "GEMINI_API_KEY=" in content:
-                        content = re.sub(r"GEMINI_API_KEY=.*", f"GEMINI_API_KEY={val}", content)
-                    else:
-                        content += f"\nGEMINI_API_KEY={val}"
-                    with open(env_path, "w", encoding="utf-8") as f:
-                        f.write(content)
-                except Exception:
-                    pass
+        if "_TEST_" in val:
+            os.environ["GEMINI_API_KEY"] = val
+        else:
+            _upsert_env_vars({"GEMINI_API_KEY": val})
     return {"success": True, "message": "Đã lưu cấu hình API Keys thành công."}
+
+
+# ============================================================
+# === v3.3: KÊNH XUẤT BẢN WEB & FANPAGE + PUBLIC WEB PORTAL ===
+# ============================================================
+
+class ChannelConfigRequest(BaseModel):
+    fb_page_id: Optional[str] = None
+    fb_page_access_token: Optional[str] = None
+    wp_site_url: Optional[str] = None
+    wp_username: Optional[str] = None
+    wp_app_password: Optional[str] = None
+    webhook_publish_url: Optional[str] = None
+    webhook_secret: Optional[str] = None
+    public_web_base_url: Optional[str] = None
+    ig_user_id: Optional[str] = None
+    public_media_base_url: Optional[str] = None
+
+
+class ChannelTestRequest(BaseModel):
+    channel: str
+    overrides: Optional[Dict[str, Any]] = None
+
+
+@app.get("/api/channels/status")
+def get_channels_status():
+    """Trả về trạng thái thực tế của tất cả kênh xuất bản Web & Fanpage."""
+    from services.publishers.facebook_publisher import is_facebook_configured
+    from services.publishers.youtube_publisher import is_youtube_configured
+    from services.publishers.website_publisher import is_wordpress_configured, is_webhook_configured
+
+    fb_ok = is_facebook_configured()
+    yt_ok = is_youtube_configured()
+    wp_ok = is_wordpress_configured()
+    wh_ok = is_webhook_configured()
+    ig_ok = bool(os.getenv("IG_USER_ID", "").strip() and fb_ok and os.getenv("PUBLIC_MEDIA_BASE_URL", "").strip().startswith("https://"))
+    tt_ok = bool(os.getenv("TIKTOK_ACCESS_TOKEN", "").strip())
+
+    return {
+        "channels": [
+            {
+                "id": "facebook_page",
+                "name": "Facebook Fanpage & Reels",
+                "configured": fb_ok,
+                "mode": "live" if fb_ok else "simulated",
+                "target_masked": _mask_secret(os.getenv("FB_PAGE_ID", "")),
+                "note": "Đăng bài ảnh/text và Reels trực tiếp qua Meta Graph API v20.0." if fb_ok else "Chưa nhập FB_PAGE_ID & FB_PAGE_ACCESS_TOKEN.",
+            },
+            {
+                "id": "youtube_shorts",
+                "name": "YouTube Shorts",
+                "configured": yt_ok,
+                "mode": "live" if yt_ok else "simulated",
+                "note": "Đã sẵn sàng OAuth2 YouTube Data API v3." if yt_ok else "Chưa chạy scripts/auth_youtube.py để cấp token OAuth2.",
+            },
+            {
+                "id": "wordpress",
+                "name": "Website WordPress (REST API)",
+                "configured": wp_ok,
+                "mode": "live" if wp_ok else "unconfigured",
+                "target_masked": os.getenv("WP_SITE_URL", "").strip(),
+                "note": f"Sẵn sàng đăng bài + ảnh đại diện lên {os.getenv('WP_SITE_URL', '').strip()}." if wp_ok else "Nhập WP_SITE_URL, WP_USERNAME và Application Password để đăng lên Website.",
+            },
+            {
+                "id": "webhook",
+                "name": "Custom Website / CMS Webhook",
+                "configured": wh_ok,
+                "mode": "live" if wh_ok else "unconfigured",
+                "target_masked": _mask_secret(os.getenv("WEBHOOK_PUBLISH_URL", "")),
+                "note": "Gửi JSON ký HMAC-SHA256 tới Website riêng / n8n / Make / Zapier." if wh_ok else "Nhập WEBHOOK_PUBLISH_URL để tích hợp mọi CMS (Next.js, Shopify, Haravan, Sapo...).",
+            },
+            {
+                "id": "aura_web",
+                "name": "AuraAI Public Web Portal",
+                "configured": True,
+                "mode": "live",
+                "target_masked": "/public/blog",
+                "note": "Cổng trang Web bài viết công khai tích hợp sẵn tại /public/blog và /public/posts/{id}.",
+            },
+            {
+                "id": "instagram",
+                "name": "Instagram Business",
+                "configured": ig_ok,
+                "mode": "live" if ig_ok else "unconfigured",
+                "note": "Sẵn sàng Meta Instagram Graph API." if ig_ok else "Cần IG_USER_ID, FB_PAGE_ACCESS_TOKEN và PUBLIC_MEDIA_BASE_URL (HTTPS).",
+            },
+            {
+                "id": "tiktok",
+                "name": "TikTok Video",
+                "configured": tt_ok,
+                "mode": "configured" if tt_ok else "unconfigured",
+                "note": "Yêu cầu TikTok Content Posting API OAuth token." if not tt_ok else "Đã có TIKTOK_ACCESS_TOKEN (cần App Review cho Direct Post).",
+            },
+        ]
+    }
+
+
+@app.post("/api/channels/config")
+def save_channels_config(req: ChannelConfigRequest, request: Request):
+    """Lưu cấu hình kết nối thật cho Fanpage Facebook, WordPress và Custom Website Webhook (Admin)."""
+    _require_roles(request, {"admin", "system admin"})
+    from services.research_collector import is_safe_public_url
+
+    mapping = {
+        "FB_PAGE_ID": req.fb_page_id,
+        "FB_PAGE_ACCESS_TOKEN": req.fb_page_access_token,
+        "WP_SITE_URL": req.wp_site_url,
+        "WP_USERNAME": req.wp_username,
+        "WP_APP_PASSWORD": req.wp_app_password,
+        "WEBHOOK_PUBLISH_URL": req.webhook_publish_url,
+        "WEBHOOK_SECRET": req.webhook_secret,
+        "PUBLIC_WEB_BASE_URL": req.public_web_base_url,
+        "IG_USER_ID": req.ig_user_id,
+        "PUBLIC_MEDIA_BASE_URL": req.public_media_base_url,
+    }
+    updates: Dict[str, str] = {}
+    for env_key, raw_val in mapping.items():
+        if raw_val is None:
+            continue
+        val = str(raw_val).strip()
+        if not val:
+            continue
+        if any(bad in val for bad in ("_MOCK_", "long_lived_token", "your_page", "your_token")):
+            raise HTTPException(status_code=400, detail=f"Không chấp nhận giá trị giả/mẫu cho {env_key}.")
+        if env_key in ("WP_SITE_URL", "WEBHOOK_PUBLISH_URL") and os.getenv("ALLOW_LOCAL_WEBHOOK") != "1" and os.getenv("TESTING") != "1":
+            safe, reason = is_safe_public_url(val)
+            if not safe:
+                raise HTTPException(status_code=400, detail=f"{env_key} không hợp lệ hoặc bị chặn SSRF: {reason}")
+        updates[env_key] = val
+
+    if not updates:
+        return {"success": True, "updated_keys": [], "message": "Không có trường mới nào cần cập nhật."}
+
+    _upsert_env_vars(updates)
+    return {
+        "success": True,
+        "updated_keys": list(updates.keys()),
+        "message": f"Đã lưu cấu hình cho {len(updates)} thông số kênh xuất bản.",
+    }
+
+
+@app.post("/api/channels/test")
+def test_channel_connection_endpoint(req: ChannelTestRequest, request: Request):
+    """Kiểm tra kết nối trực tiếp tới Facebook Page / YouTube / WordPress / Webhook / AuraAI Web."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
+    from services.publishers.facebook_publisher import test_facebook_connection
+    from services.publishers.youtube_publisher import test_youtube_connection
+    from services.publishers.website_publisher import test_wordpress_connection, test_webhook_connection
+
+    ch = (req.channel or "").strip().lower()
+    ov = req.overrides or {}
+    if ch in ("facebook", "facebook_page", "facebook_reels", "fanpage"):
+        return test_facebook_connection(
+            page_id=ov.get("fb_page_id"),
+            access_token=ov.get("fb_page_access_token"),
+        )
+    if ch in ("youtube", "youtube_shorts"):
+        return test_youtube_connection()
+    if ch in ("wordpress", "wp"):
+        return test_wordpress_connection(overrides=ov)
+    if ch in ("webhook", "custom_web", "cms"):
+        return test_webhook_connection(overrides=ov)
+    if ch in ("aura_web", "web_portal", "portal"):
+        return {
+            "ok": True,
+            "channel": "aura_web",
+            "target_name": "/public/blog",
+            "message": "AuraAI Public Web Portal đang hoạt động trực tuyến tại /public/blog và /public/posts/{id}.",
+        }
+    raise HTTPException(status_code=400, detail=f"Kênh kiểm tra '{req.channel}' không được hỗ trợ.")
+
+
+@app.get("/public/blog", response_class=HTMLResponse)
+def public_web_blog_index():
+    """Trang Web công khai liệt kê các bài viết chiến dịch đã duyệt / xuất bản."""
+    from services.publishers.website_publisher import render_public_blog_html
+
+    conn = get_connection()
+    try:
+        all_posts = crud.get_all_posts(conn)
+        visible = [
+            p for p in all_posts
+            if str(p.get("status") or "").strip().lower() in ("published", "approved")
+        ]
+        visible.sort(key=lambda x: int(x.get("id") or 0), reverse=True)
+        return HTMLResponse(content=render_public_blog_html(visible[:60]))
+    finally:
+        conn.close()
+
+
+@app.get("/public/posts/{post_id}", response_class=HTMLResponse)
+def public_web_post_detail(post_id: int):
+    """Trang bài viết HTML chuẩn SEO/OpenGraph cho từng bài đã duyệt/xuất bản (chặn Draft/Pending)."""
+    from services.publishers.website_publisher import render_public_post_html
+
+    conn = get_connection()
+    try:
+        post = crud.get_post_by_id(conn, post_id)
+        if not post:
+            raise HTTPException(status_code=404, detail="Không tìm thấy bài viết công khai.")
+        status_lower = str(post.get("status") or "").strip().lower()
+        if status_lower not in ("published", "approved"):
+            raise HTTPException(status_code=404, detail="Bài viết chưa được phê duyệt để hiển thị công khai.")
+
+        camp_name = ""
+        if post.get("campaign_id"):
+            camp = crud.get_campaign_by_id(conn, int(post["campaign_id"]))
+            if camp:
+                camp_name = camp.get("name") or ""
+
+        video_url = ""
+        try:
+            vjobs = crud.list_video_jobs(conn, post_id=post_id, limit=1)
+            if vjobs and vjobs[0].get("video_url"):
+                video_url = str(vjobs[0]["video_url"])
+        except Exception:
+            pass
+
+        return HTMLResponse(content=render_public_post_html(post, campaign_name=camp_name, video_url=video_url))
+    finally:
+        conn.close()
+
+
+class DatabaseConfigRequest(BaseModel):
+    pg_host: Optional[str] = "localhost"
+    pg_port: Optional[int] = 5432
+    pg_db: Optional[str] = "marketing_ai"
+    pg_user: Optional[str] = "postgres"
+    pg_password: Optional[str] = None
+    database_url: Optional[str] = None
+    force_sqlite: Optional[bool] = False
+
+
+@app.get("/api/config/database")
+def get_database_config_endpoint(request: Request):
+    """Lấy trạng thái & thông số kết nối cơ sở dữ liệu hiện tại (không lộ mật khẩu)."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
+    conn = get_connection()
+    try:
+        db_type = get_db_type(conn)
+    finally:
+        conn.close()
+    diag = get_database_diagnostics()
+    return {
+        "db_type": db_type,
+        "is_postgres": db_type == "postgres",
+        "engine": "PostgreSQL 16" if db_type == "postgres" else "SQLite 3 Fallback",
+        **diag,
+    }
+
+
+@app.post("/api/config/database/test")
+def test_database_config_endpoint(req: DatabaseConfigRequest, request: Request):
+    """Kiểm tra thử kết nối PostgreSQL trước khi lưu cấu hình."""
+    _require_roles(request, {"admin", "system admin", "marketing lead"})
+    return test_postgres_connection(
+        host=req.pg_host,
+        port=req.pg_port,
+        dbname=req.pg_db,
+        user=req.pg_user,
+        password=req.pg_password,
+        database_url=req.database_url,
+    )
+
+
+@app.post("/api/config/database")
+def save_database_config_endpoint(req: DatabaseConfigRequest, request: Request):
+    """Lưu cấu hình kết nối PostgreSQL / SQLite vào .env và kết nối lại ngay không cần khởi động lại app."""
+    _require_roles(request, {"admin", "system admin"})
+    from urllib.parse import quote_plus
+    from database.models import init_database
+
+    updates: Dict[str, str] = {}
+    if req.force_sqlite:
+        updates["AURAAI_FORCE_SQLITE"] = "1"
+    else:
+        updates["AURAAI_FORCE_SQLITE"] = "0"
+        host = (req.pg_host or "localhost").strip()
+        port = int(req.pg_port or 5432)
+        dbname = (req.pg_db or "marketing_ai").strip()
+        user = (req.pg_user or "postgres").strip()
+        pwd = req.pg_password if (req.pg_password is not None and req.pg_password != "") else os.getenv("POSTGRES_PASSWORD", "")
+
+        # Kiểm tra kết nối trước khi ghi đè để tránh lưu thông số sai
+        probe = test_postgres_connection(
+            host=host,
+            port=port,
+            dbname=dbname,
+            user=user,
+            password=pwd,
+            database_url=(req.database_url or "").strip() or None,
+        )
+        if not probe.get("ok"):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "DB_CONNECTION_FAILED", "message": probe.get("message") or "Không kết nối được PostgreSQL."},
+            )
+
+        updates["POSTGRES_HOST"] = host
+        updates["POSTGRES_PORT"] = str(port)
+        updates["POSTGRES_DB"] = dbname
+        updates["POSTGRES_USER"] = user
+        if pwd:
+            updates["POSTGRES_PASSWORD"] = pwd
+        if (req.database_url or "").strip():
+            updates["DATABASE_URL"] = req.database_url.strip()
+        else:
+            updates["DATABASE_URL"] = f"postgresql://{quote_plus(user)}:{quote_plus(pwd)}@{host}:{port}/{dbname}"
+
+    _upsert_env_vars(updates)
+    result = reconnect_database()
+    try:
+        init_database()
+    except Exception as exc:
+        logger.warning(f"init_database after reconnect warning: {exc}")
+
+    return {
+        "success": True,
+        "message": (
+            f"Đã kết nối thành công tới PostgreSQL ({updates.get('POSTGRES_DB')})!"
+            if result.get("is_postgres")
+            else "Đã chuyển sang chế độ SQLite cục bộ."
+        ),
+        **result,
+    }
 
 
 @app.post("/api/admin/clear-cache")
@@ -4262,6 +4945,73 @@ def clear_system_cache(request: Request):
     }
 
 
+
+
+# ============================================================
+# === v3.3: DESKTOP / SINGLE-PORT SPA STATIC SERVING ===
+# ============================================================
+
+def _resolve_frontend_dist_dir() -> Optional[str]:
+    """Tìm thư mục frontend/dist (hỗ trợ cả chạy dev và đóng gói PyInstaller .exe)."""
+    candidates = []
+    env_dist = (os.getenv("AURAAI_FRONTEND_DIST") or "").strip()
+    if env_dist:
+        candidates.append(env_dist)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, "frontend", "dist"))
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend", "dist"))
+    for c in candidates:
+        if c and os.path.isfile(os.path.join(c, "index.html")):
+            return os.path.abspath(c)
+    return None
+
+
+def _is_spa_serving_enabled() -> bool:
+    """Bật phục vụ giao diện React build sẵn trong cùng 1 cổng (Desktop / Production single-port)."""
+    return os.getenv("AURAAI_SERVE_FRONTEND", "").strip() == "1" or bool(getattr(sys, "frozen", False))
+
+
+@app.get("/")
+def serve_root_or_spa():
+    """Phục vụ ứng dụng React SPA khi chạy chế độ Desktop / Single-Port; trả metadata JSON ở chế độ API thuần."""
+    if _is_spa_serving_enabled():
+        dist_dir = _resolve_frontend_dist_dir()
+        if dist_dir:
+            return FileResponse(os.path.join(dist_dir, "index.html"))
+    return {
+        "service": "AuraAI Marketing Engine API",
+        "version": "3.3.0",
+        "docs": "/docs",
+        "public_blog": "/public/blog",
+    }
+
+
+@app.get("/{spa_path:path}")
+def serve_spa_assets_and_fallback(spa_path: str):
+    """Phục vụ file tĩnh trong frontend/dist và fallback SPA cho React Router khi bật AURAAI_SERVE_FRONTEND=1."""
+    clean = (spa_path or "").replace("\\", "/").lstrip("/")
+    if not _is_spa_serving_enabled() or clean in ("api", "media", "public") or clean.startswith(("api/", "media/", "public/")):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    # Chặn tuyệt đối các tệp ẩn (.env, .git, .jwt_secret...) và path traversal
+    if clean and any(part in ("..", ".") or part.startswith(".") for part in clean.split("/")):
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    dist_dir = _resolve_frontend_dist_dir()
+    if not dist_dir:
+        raise HTTPException(status_code=404, detail="Chưa tìm thấy frontend/dist. Hãy chạy npm run build.")
+
+    if clean:
+        candidate = os.path.abspath(os.path.join(dist_dir, clean))
+        try:
+            if os.path.commonpath([dist_dir, candidate]) == dist_dir and os.path.isfile(candidate):
+                cache_hdr = "public, max-age=31536000, immutable" if clean.startswith("assets/") else "no-cache"
+                return FileResponse(candidate, headers={"Cache-Control": cache_hdr})
+        except ValueError:
+            pass
+
+    return FileResponse(os.path.join(dist_dir, "index.html"), headers={"Cache-Control": "no-cache"})
 
 
 if __name__ == "__main__":
