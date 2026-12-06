@@ -1,45 +1,57 @@
 import React, { useState, useEffect } from 'react';
 import '../brand-rules.css';
-import { 
-  fetchBrandRules, 
-  createBrandRuleApi, 
+import {
+  fetchBrandRules,
+  createBrandRuleApi,
   updateBrandRuleApi,
   fetchBrandMemory,
   deleteBrandMemory,
 } from '../api';
 
 const COMPLIANCE_RULES = [
-  { code: 'CORE-001', pack: 'core_ads_vn', severity: 'critical', name: 'Cam kết tuyệt đối', 
+  {
+    code: 'CORE-001', pack: 'core_ads_vn', severity: 'critical', name: 'Cam kết tuyệt đối',
     keywords: ['cam kết 100%', 'đảm bảo 100%', 'chắc chắn 100%'],
     message: 'Cam kết tuyệt đối không có bằng chứng vi phạm quy định quảng cáo.',
-    suggestion: 'Dùng: "có thể giúp cải thiện..." hoặc dẫn kết quả nghiên cứu cụ thể.' },
-  { code: 'CORE-002', pack: 'core_ads_vn', severity: 'warning', name: 'Từ ngữ so sánh tuyệt đối',
+    suggestion: 'Dùng: "có thể giúp cải thiện..." hoặc dẫn kết quả nghiên cứu cụ thể.'
+  },
+  {
+    code: 'CORE-002', pack: 'core_ads_vn', severity: 'warning', name: 'Từ ngữ so sánh tuyệt đối',
     keywords: ['số 1', 'tốt nhất', 'duy nhất', 'hàng đầu'],
     message: 'Từ ngữ tuyệt đối yêu cầu bằng chứng kiểm chứng độc lập.',
-    suggestion: 'Thêm nguồn: "theo khảo sát X" hoặc "được chứng nhận bởi..."' },
-  { code: 'COS-001', pack: 'cosmetics_vn', severity: 'critical', name: 'Ngôn ngữ điều trị bệnh',
+    suggestion: 'Thêm nguồn: "theo khảo sát X" hoặc "được chứng nhận bởi..."'
+  },
+  {
+    code: 'COS-001', pack: 'cosmetics_vn', severity: 'critical', name: 'Ngôn ngữ điều trị bệnh',
     keywords: ['chữa khỏi', 'trị dứt điểm', 'điều trị', 'chữa bệnh', 'thần dược'],
     message: 'Mỹ phẩm không được quảng cáo như thuốc điều trị bệnh.',
-    suggestion: 'Dùng: "giúp làm dịu", "hỗ trợ cải thiện", "làm giảm biểu hiện"' },
-  { code: 'COS-002', pack: 'cosmetics_vn', severity: 'critical', name: 'Thay thế thuốc',
+    suggestion: 'Dùng: "giúp làm dịu", "hỗ trợ cải thiện", "làm giảm biểu hiện"'
+  },
+  {
+    code: 'COS-002', pack: 'cosmetics_vn', severity: 'critical', name: 'Thay thế thuốc',
     keywords: ['thay thế thuốc', 'không cần thuốc', 'hiệu quả hơn thuốc'],
     message: 'Nghiêm cấm gợi ý mỹ phẩm thay thế thuốc điều trị.',
-    suggestion: 'Chỉ mô tả công dụng làm đẹp, không so sánh với thuốc.' },
-  { code: 'COS-003', pack: 'cosmetics_vn', severity: 'warning', name: 'Trước/sau & chứng nhận',
+    suggestion: 'Chỉ mô tả công dụng làm đẹp, không so sánh với thuốc.'
+  },
+  {
+    code: 'COS-003', pack: 'cosmetics_vn', severity: 'warning', name: 'Trước/sau & chứng nhận',
     keywords: ['trước sau', 'kết quả thực tế', 'chứng minh lâm sàng'],
     message: 'Hình ảnh/số liệu trước-sau cần có bằng chứng kiểm chứng.',
-    suggestion: 'Thêm: nguồn nghiên cứu, số mẫu thử, điều kiện đo lường.' },
-  { code: 'CORE-003', pack: 'core_ads_vn', severity: 'critical', name: 'Thiếu nhãn quảng cáo',
+    suggestion: 'Thêm: nguồn nghiên cứu, số mẫu thử, điều kiện đo lường.'
+  },
+  {
+    code: 'CORE-003', pack: 'core_ads_vn', severity: 'critical', name: 'Thiếu nhãn quảng cáo',
     keywords: [],
     description: 'Bài paid_ad hoặc creator_partnership phải có nhãn "#QuảngCáo" hoặc "Nội dung tài trợ".',
     message: 'Nội dung có quan hệ thương mại phải công khai minh bạch.',
-    suggestion: 'Thêm #QuảngCáo hoặc "Nội dung được tài trợ bởi [Thương hiệu]".' },
+    suggestion: 'Thêm #QuảngCáo hoặc "Nội dung được tài trợ bởi [Thương hiệu]".'
+  },
 ];
 
 const SEVERITY_CONFIG = {
   critical: { icon: '●', label: 'Nghiêm trọng (Critical)', cls: 'compliance-rule-critical' },
-  warning:  { icon: '▲', label: 'Cảnh báo (Warning)',  cls: 'compliance-rule-warning'  },
-  info:     { icon: '◆', label: 'Lưu ý (Info)',      cls: 'compliance-rule-info'     },
+  warning: { icon: '▲', label: 'Cảnh báo (Warning)', cls: 'compliance-rule-warning' },
+  info: { icon: '◆', label: 'Lưu ý (Info)', cls: 'compliance-rule-info' },
 };
 
 const PACK_LABELS = {
@@ -175,8 +187,8 @@ export default function BrandRules({ currentUser = null }) {
           const merged = [...prev];
           dbRules.forEach(dbr => {
             const existingIdx = merged.findIndex(r => r.id === dbr.id || r.name === dbr.name);
-            const fbWords = Array.isArray(dbr.forbidden_words) 
-              ? dbr.forbidden_words 
+            const fbWords = Array.isArray(dbr.forbidden_words)
+              ? dbr.forbidden_words
               : (dbr.forbidden_words || '').split(',').map(w => w.trim()).filter(Boolean);
             const mdWords = Array.isArray(dbr.mandatory_keywords)
               ? dbr.mandatory_keywords
@@ -251,8 +263,8 @@ export default function BrandRules({ currentUser = null }) {
       violations: foundForbidden,
       matchedMandatory,
       missingMandatory,
-      rewrite: rewritten !== textToScan 
-        ? rewritten 
+      rewrite: rewritten !== textToScan
+        ? rewritten
         : 'Nội dung hiện tại đã tránh được các cụm từ cấm chính trong bộ quy tắc đang chọn.'
     });
   };
@@ -440,21 +452,21 @@ export default function BrandRules({ currentUser = null }) {
             <span className="status-dot dot-green"></span>
             <span className="mono-text">Sàng lọc tuân thủ AI: Active</span>
           </div>
-          
+
           <button className="btn btn-secondary" type="button" onClick={handleExportJSON}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-              <polyline points="7 10 12 15 17 10"/>
-              <line x1="12" y1="15" x2="12" y2="3"/>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
             </svg>
             <span>Xuất cấu hình JSON</span>
           </button>
 
           <button className="btn btn-primary" type="button" onClick={handleApplyToSystem}>
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
-              <polyline points="17 21 17 13 7 13 7 21"/>
-              <polyline points="7 3 7 8 15 8"/>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+              <polyline points="17 21 17 13 7 13 7 21" />
+              <polyline points="7 3 7 8 15 8" />
             </svg>
             <span>{savedSuccess ? 'Đã áp dụng vào DB ✓' : 'Áp dụng toàn hệ thống'}</span>
           </button>
@@ -471,8 +483,8 @@ export default function BrandRules({ currentUser = null }) {
           <div className="panel">
             <div className="panel-header">
               <div className="panel-title-group">
-                <svg className="icon-brand" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                <svg className="icon-brand" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                 </svg>
                 <h2 className="panel-title-sm">BỘ QUY TẮC THƯƠNG HIỆU</h2>
               </div>
@@ -484,8 +496,8 @@ export default function BrandRules({ currentUser = null }) {
                 const isSelected = rule.id === activeRuleId;
                 const isActiveStatus = rule.status === 'Active';
                 return (
-                  <div 
-                    key={rule.id} 
+                  <div
+                    key={rule.id}
                     className={`rule-card ${isSelected ? 'selected' : ''}`}
                     onClick={() => setActiveRuleId(rule.id)}
                     tabIndex={0}
@@ -500,17 +512,17 @@ export default function BrandRules({ currentUser = null }) {
                     <p className="rule-desc">{rule.description}</p>
                     <div className="rule-metrics">
                       <span className="metric-item metric-danger">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
-                          <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                          <line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" />
                         </svg>
                         {rule.forbidden_list.length} từ cấm
                       </span>
                       <span className="metric-sep">&bull;</span>
                       <span className="metric-item metric-success">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                          <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
-                          <polyline points="22 4 12 14.01 9 11.01"/>
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                          <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                          <polyline points="22 4 12 14.01 9 11.01" />
                         </svg>
                         {rule.mandatory_list.length} từ khóa
                       </span>
@@ -521,8 +533,8 @@ export default function BrandRules({ currentUser = null }) {
             </div>
 
             <button className="btn-add-rule" type="button" onClick={() => setShowAddModal(true)}>
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                <line x1="12" y1="5" x2="12" y2="19" /><line x1="5" y1="12" x2="19" y2="12" />
               </svg>
               <span>Thêm bộ quy tắc mới</span>
             </button>
@@ -532,9 +544,9 @@ export default function BrandRules({ currentUser = null }) {
           <div className="panel">
             <div className="panel-header">
               <h2 className="panel-title-base">Hiệu suất Guardrail</h2>
-              <svg className="icon-success" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
-              </svg>
+              <span className="badge mono-text" style={{ fontSize: '9.5px', background: '#fef5e6', color: '#8a3f06', border: '1px solid #f2d09b' }}>
+                Số liệu minh họa
+              </span>
             </div>
 
             <div className="stats-box">
@@ -560,8 +572,8 @@ export default function BrandRules({ currentUser = null }) {
             </div>
 
             <div className="engine-footer mono-text">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z"/>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z" />
               </svg>
               <span>LLM Engine: Gemini 1.5 Pro + Regulatory VectorDB</span>
             </div>
@@ -569,7 +581,6 @@ export default function BrandRules({ currentUser = null }) {
 
           {/* Compliance Doc Promo Card */}
           <div className="compliance-banner">
-            <div className="banner-eyebrow mono-text">BRD-COMPLIANCE-DOC</div>
             <h3 className="banner-title">Bộ quy chuẩn Dược Mỹ Phẩm 2026</h3>
             <p className="banner-desc">
               Tự động đồng bộ và cập nhật danh mục từ ngữ vi phạm cùng Cục Quản lý Dược Việt Nam (DAV).
@@ -591,402 +602,402 @@ export default function BrandRules({ currentUser = null }) {
               className={`main-tab-btn ${activeMainTab === 'config' ? 'main-tab-active' : ''}`}
               onClick={() => setActiveMainTab('config')}
             >
-              ⚙️ Cấu hình Brand Rule
+              Cấu hình Brand Rule
             </button>
             <button
               className={`main-tab-btn ${activeMainTab === 'compliance-rules' ? 'main-tab-active' : ''}`}
               onClick={() => setActiveMainTab('compliance-rules')}
             >
-              🛡️ Quy tắc tuân thủ
+              Quy tắc tuân thủ
             </button>
             <button
               className={`main-tab-btn ${activeMainTab === 'brand-memory' ? 'main-tab-active' : ''}`}
               onClick={() => setActiveMainTab('brand-memory')}
             >
-              🧠 Brand Memory (AI đã học)
+              Brand Memory (AI đã học)
             </button>
           </div>
 
           {/* CONFIG TAB */}
           {activeMainTab === 'config' && (<>
 
-          {/* RULE CONFIGURATION PANEL */}
-          <section className="panel config-panel">
-            {/* Config Header */}
-            <div className="config-header">
-              <div>
-                <div className="config-meta">
-                  <span className="badge badge-warning-outline mono-text">
-                    {selectedRule.code} &bull; {selectedRule.status.toUpperCase()}
-                  </span>
-                  <span className="meta-scope">Áp dụng: {selectedRule.scope || 'Toàn bộ chiến dịch'}</span>
-                </div>
-                <h2 className="config-title">Cấu hình {selectedRule.name}</h2>
-              </div>
-
-              <div className="config-header-controls">
-                <label className="toggle-control" htmlFor="ruleActiveToggle">
-                  <span className="toggle-label">Kích hoạt bộ lọc</span>
-                  <input 
-                    type="checkbox" 
-                    id="ruleActiveToggle" 
-                    checked={selectedRule.status === 'Active'}
-                    onChange={handleToggleStatus}
-                  />
-                  <span className="toggle-Track"></span>
-                </label>
-              </div>
-            </div>
-
-            <hr className="section-divider" />
-
-            {/* SECTION 1: NEGATIVE KEYWORDS / BLACKLIST */}
-            <div className="rule-section">
-              <div className="section-head">
-                <div className="section-head-left">
-                  <div className="section-title-row">
-                    <span className="icon-badge icon-badge-danger">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                        <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/>
-                        <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
-                      </svg>
+            {/* RULE CONFIGURATION PANEL */}
+            <section className="panel config-panel">
+              {/* Config Header */}
+              <div className="config-header">
+                <div>
+                  <div className="config-meta">
+                    <span className="badge badge-warning-outline mono-text">
+                      {selectedRule.code} &bull; {selectedRule.status.toUpperCase()}
                     </span>
-                    <h3 className="section-title">Từ Cấm Tuyệt Đối (Negative Keywords / Blacklist)</h3>
+                    <span className="meta-scope">Áp dụng: {selectedRule.scope || 'Toàn bộ chiến dịch'}</span>
                   </div>
-                  <p className="section-subtitle">
-                    Khi xuất hiện trong bản thảo, hệ thống sẽ báo đỏ và tự động gợi ý cụm từ thay thế hợp lệ.
-                  </p>
+                  <h2 className="config-title">Cấu hình {selectedRule.name}</h2>
                 </div>
-                <span className="badge badge-danger-soft mono-text">
-                  {selectedRule.forbidden_list.length} từ bị chặn
-                </span>
-              </div>
 
-              {/* Tag Box with Replacement Logic */}
-              <div className="tag-container tag-container-danger" id="blacklistContainer">
-                {selectedRule.forbidden_list.map((item, idx) => (
-                  <div key={idx} className="keyword-chip chip-danger">
-                    <span className="chip-Forbidden">{item.word}</span>
-                    <span className="chip-arrow">&rarr;</span>
-                    <span className="chip-suggest">{item.suggest || 'tối ưu'}</span>
-                    <button 
-                      type="button" 
-                      className="chip-remove" 
-                      aria-label="Xóa"
-                      onClick={() => handleRemoveForbidden(item.word)}
-                    >
-                      &times;
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              {/* Logical Dual Input Row */}
-              <form onSubmit={handleAddForbidden} className="input-group-row">
-                <div className="input-wrapper">
-                  <input
-                    type="text"
-                    id="forbiddenInput"
-                    className="form-input"
-                    value={forbiddenInput}
-                    onChange={(e) => setForbiddenInput(e.target.value)}
-                    placeholder="Nhập cụm từ cấm (VD: trị dứt điểm, khỏi hoàn toàn)..."
-                  />
-                </div>
-                <div className="input-wrapper input-wrapper-sm">
-                  <input
-                    type="text"
-                    id="replacementInput"
-                    className="form-input"
-                    value={replacementInput}
-                    onChange={(e) => setReplacementInput(e.target.value)}
-                    placeholder="Từ thay thế an toàn (VD: làm dịu da)..."
-                  />
-                </div>
-                <button className="btn btn-danger" type="submit" id="addForbiddenBtn">
-                  + Thêm từ cấm
-                </button>
-              </form>
-            </div>
-
-            <hr className="section-divider" />
-
-            {/* SECTION 2: MANDATORY KEYWORDS */}
-            <div className="rule-section">
-              <div className="section-head">
-                <div className="section-head-left">
-                  <div className="section-title-row">
-                    <span className="icon-badge icon-badge-success">
-                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
-                        <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/>
-                        <polyline points="22 4 12 14.01 9 11.01"/>
-                      </svg>
-                    </span>
-                    <h3 className="section-title">Từ Khóa Bắt Buộc (Mandatory Keywords)</h3>
-                  </div>
-                  <p className="section-subtitle">
-                    Các thuật ngữ khoa học và nhận diện thương hiệu cần xuất hiện ít nhất 1 lần trong bài viết phễu Launch.
-                  </p>
-                </div>
-                <span className="badge badge-success-soft mono-text">
-                  {selectedRule.mandatory_list.length} từ khóa
-                </span>
-              </div>
-
-              <div className="tag-container tag-container-success" id="mandatoryContainer">
-                {selectedRule.mandatory_list.map((item, idx) => (
-                  <div key={idx} className="keyword-chip chip-success">
-                    <span>{item.word}</span>
-                    <span className="chip-tag-type">{item.type || 'Thuật ngữ'}</span>
-                    <button 
-                      type="button" 
-                      className="chip-remove" 
-                      aria-label="Xóa"
-                      onClick={() => handleRemoveMandatory(item.word)}
-                    >
-                      &times;
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <form onSubmit={handleAddMandatory} className="input-group-row">
-                <div className="input-wrapper">
-                  <input
-                    type="text"
-                    id="mandatoryInput"
-                    className="form-input"
-                    value={mandatoryInput}
-                    onChange={(e) => setMandatoryInput(e.target.value)}
-                    placeholder="Nhập từ khóa bắt buộc cần bổ sung (Ví dụ: Panthenol 5%, Cấp ẩm sâu)..."
-                  />
-                </div>
-                <button className="btn btn-success" type="submit" id="addMandatoryBtn">
-                  + Thêm từ khóa
-                </button>
-              </form>
-            </div>
-
-            <hr className="section-divider" />
-
-            {/* SECTION 3: TONE OF VOICE & THRESHOLD SCORE */}
-            <div className="parameters-grid">
-              <div className="param-box">
-                <label className="param-label" htmlFor="toneSelect">
-                  Giọng Điệu Thương Hiệu (Tone of Voice)
-                </label>
-                <div className="select-wrapper">
-                  <select 
-                    id="toneSelect" 
-                    className="form-select"
-                    value={selectedRule.tone_of_voice || 'expert-friendly'}
-                    onChange={(e) => handleToneChange(e.target.value)}
-                  >
-                    <option value="expert-friendly">Chuyên gia &amp; Thân thiện (Dermatological &amp; Empathetic)</option>
-                    <option value="clinical">Khoa học Lâm sàng (Clinical &amp; Evidence-based)</option>
-                    <option value="luxury">Cao cấp &amp; Tinh tế (Premium Skincare)</option>
-                    <option value="genz">Trẻ trung &amp; Năng động (Gen Z Social)</option>
-                  </select>
-                </div>
-                <span className="param-hint">Định hướng văn phong khi AI tự động viết lại câu vi phạm.</span>
-              </div>
-
-              <div className="param-box">
-                <div className="slider-header">
-                  <label className="param-label" htmlFor="scoreSlider">
-                    Điểm Đạt Chuẩn Tối Thiểu (Auto-Pass Threshold)
+                <div className="config-header-controls">
+                  <label className="toggle-control" htmlFor="ruleActiveToggle">
+                    <span className="toggle-label">Kích hoạt bộ lọc</span>
+                    <input
+                      type="checkbox"
+                      id="ruleActiveToggle"
+                      checked={selectedRule.status === 'Active'}
+                      onChange={handleToggleStatus}
+                    />
+                    <span className="toggle-Track"></span>
                   </label>
-                  <span className="score-pill mono-text" id="scoreValueDisplay">
-                    {selectedRule.compliance_threshold} / 100
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  id="scoreSlider"
-                  className="range-slider"
-                  min="50"
-                  max="100"
-                  value={selectedRule.compliance_threshold}
-                  onChange={(e) => handleThresholdChange(e.target.value)}
-                />
-                <div className="threshold-legend">
-                  <span className="legend-item legend-danger">&lt; 70: Chặn tự động</span>
-                  <span className="legend-item legend-warning">70–87: Duyệt thủ công</span>
-                  <span className="legend-item legend-success">&ge; 88: Tự động duyệt</span>
                 </div>
               </div>
-            </div>
-          </section>
 
-          {/* LIVE COMPLIANCE TESTER PANEL */}
-          <section className="panel tester-panel">
-            <div className="tester-header">
-              <div className="tester-title-group">
-                <svg className="icon-brand" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                  <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z"/>
-                </svg>
-                <h2 className="panel-title-sm">BỘ KIỂM THỬ TUÂN THỦ TỨC THÌ (LIVE COMPLIANCE TESTER)</h2>
-              </div>
+              <hr className="section-divider" />
 
-              <div className="sample-actions">
-                <span className="sample-label">Mẫu thử nhanh:</span>
-                <button 
-                  type="button" 
-                  className="btn-chip" 
-                  id="loadViolationSample"
-                  onClick={() => {
-                    const sample = 'Sản phẩm cam kết 100% trị dứt điểm và hiệu quả số 1 thị trường chỉ sau 24h!';
-                    setComplianceText(sample);
-                    runComplianceScan(sample);
-                  }}
-                >
-                  Mẫu vi phạm
-                </button>
-                <button 
-                  type="button" 
-                  className="btn-chip" 
-                  id="loadStandardSample"
-                  onClick={() => {
-                    const sample = 'Sản phẩm chính hãng giúp hỗ trợ cải thiện rõ rệt theo đúng thông số công bố sau 4 tuần sử dụng.';
-                    setComplianceText(sample);
-                    runComplianceScan(sample);
-                  }}
-                >
-                  Mẫu đạt chuẩn
-                </button>
-              </div>
-            </div>
-
-            <div className="tester-body">
-              {/* Input Column */}
-              <div className="tester-input-col">
-                <label htmlFor="complianceInput" className="sub-label">Bản thảo nội dung cần kiểm tra</label>
-                <textarea 
-                  id="complianceInput" 
-                  className="tester-textarea" 
-                  rows="4"
-                  value={complianceText}
-                  onChange={(e) => {
-                    setComplianceText(e.target.value);
-                  }}
-                />
-
-                <div className="tester-toolbar">
-                  <span className="char-counter mono-text">
-                    {charCount} ký tự &bull; {wordCount} từ
+              {/* SECTION 1: NEGATIVE KEYWORDS / BLACKLIST */}
+              <div className="rule-section">
+                <div className="section-head">
+                  <div className="section-head-left">
+                    <div className="section-title-row">
+                      <span className="icon-badge icon-badge-danger">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                          <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+                          <line x1="12" y1="9" x2="12" y2="13" /><line x1="12" y1="17" x2="12.01" y2="17" />
+                        </svg>
+                      </span>
+                      <h3 className="section-title">Từ Cấm Tuyệt Đối (Negative Keywords / Blacklist)</h3>
+                    </div>
+                    <p className="section-subtitle">
+                      Khi xuất hiện trong bản thảo, hệ thống sẽ báo đỏ và tự động gợi ý cụm từ thay thế hợp lệ.
+                    </p>
+                  </div>
+                  <span className="badge badge-danger-soft mono-text">
+                    {selectedRule.forbidden_list.length} từ bị chặn
                   </span>
-                  <button 
-                    type="button" 
-                    className="btn btn-primary" 
-                    id="runScanBtn"
-                    onClick={() => runComplianceScan()}
+                </div>
+
+                {/* Tag Box with Replacement Logic */}
+                <div className="tag-container tag-container-danger" id="blacklistContainer">
+                  {selectedRule.forbidden_list.map((item, idx) => (
+                    <div key={idx} className="keyword-chip chip-danger">
+                      <span className="chip-Forbidden">{item.word}</span>
+                      <span className="chip-arrow">&rarr;</span>
+                      <span className="chip-suggest">{item.suggest || 'tối ưu'}</span>
+                      <button
+                        type="button"
+                        className="chip-remove"
+                        aria-label="Xóa"
+                        onClick={() => handleRemoveForbidden(item.word)}
+                      >
+                        &times;
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Logical Dual Input Row */}
+                <form onSubmit={handleAddForbidden} className="input-group-row">
+                  <div className="input-wrapper">
+                    <input
+                      type="text"
+                      id="forbiddenInput"
+                      className="form-input"
+                      value={forbiddenInput}
+                      onChange={(e) => setForbiddenInput(e.target.value)}
+                      placeholder="Nhập cụm từ cấm (VD: trị dứt điểm, khỏi hoàn toàn)..."
+                    />
+                  </div>
+                  <div className="input-wrapper input-wrapper-sm">
+                    <input
+                      type="text"
+                      id="replacementInput"
+                      className="form-input"
+                      value={replacementInput}
+                      onChange={(e) => setReplacementInput(e.target.value)}
+                      placeholder="Từ thay thế an toàn (VD: làm dịu da)..."
+                    />
+                  </div>
+                  <button className="btn btn-danger" type="submit" id="addForbiddenBtn">
+                    + Thêm từ cấm
+                  </button>
+                </form>
+              </div>
+
+              <hr className="section-divider" />
+
+              {/* SECTION 2: MANDATORY KEYWORDS */}
+              <div className="rule-section">
+                <div className="section-head">
+                  <div className="section-head-left">
+                    <div className="section-title-row">
+                      <span className="icon-badge icon-badge-success">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2">
+                          <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14" />
+                          <polyline points="22 4 12 14.01 9 11.01" />
+                        </svg>
+                      </span>
+                      <h3 className="section-title">Từ Khóa Bắt Buộc (Mandatory Keywords)</h3>
+                    </div>
+                    <p className="section-subtitle">
+                      Các thuật ngữ khoa học và nhận diện thương hiệu cần xuất hiện ít nhất 1 lần trong bài viết phễu Launch.
+                    </p>
+                  </div>
+                  <span className="badge badge-success-soft mono-text">
+                    {selectedRule.mandatory_list.length} từ khóa
+                  </span>
+                </div>
+
+                <div className="tag-container tag-container-success" id="mandatoryContainer">
+                  {selectedRule.mandatory_list.map((item, idx) => (
+                    <div key={idx} className="keyword-chip chip-success">
+                      <span>{item.word}</span>
+                      <span className="chip-tag-type">{item.type || 'Thuật ngữ'}</span>
+                      <button
+                        type="button"
+                        className="chip-remove"
+                        aria-label="Xóa"
+                        onClick={() => handleRemoveMandatory(item.word)}
+                      >
+                        &times;
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                <form onSubmit={handleAddMandatory} className="input-group-row">
+                  <div className="input-wrapper">
+                    <input
+                      type="text"
+                      id="mandatoryInput"
+                      className="form-input"
+                      value={mandatoryInput}
+                      onChange={(e) => setMandatoryInput(e.target.value)}
+                      placeholder="Nhập từ khóa bắt buộc cần bổ sung (Ví dụ: Panthenol 5%, Cấp ẩm sâu)..."
+                    />
+                  </div>
+                  <button className="btn btn-success" type="submit" id="addMandatoryBtn">
+                    + Thêm từ khóa
+                  </button>
+                </form>
+              </div>
+
+              <hr className="section-divider" />
+
+              {/* SECTION 3: TONE OF VOICE & THRESHOLD SCORE */}
+              <div className="parameters-grid">
+                <div className="param-box">
+                  <label className="param-label" htmlFor="toneSelect">
+                    Giọng Điệu Thương Hiệu (Tone of Voice)
+                  </label>
+                  <div className="select-wrapper">
+                    <select
+                      id="toneSelect"
+                      className="form-select"
+                      value={selectedRule.tone_of_voice || 'expert-friendly'}
+                      onChange={(e) => handleToneChange(e.target.value)}
+                    >
+                      <option value="expert-friendly">Chuyên gia &amp; Thân thiện (Dermatological &amp; Empathetic)</option>
+                      <option value="clinical">Khoa học Lâm sàng (Clinical &amp; Evidence-based)</option>
+                      <option value="luxury">Cao cấp &amp; Tinh tế (Premium Skincare)</option>
+                      <option value="genz">Trẻ trung &amp; Năng động (Gen Z Social)</option>
+                    </select>
+                  </div>
+                  <span className="param-hint">Định hướng văn phong khi AI tự động viết lại câu vi phạm.</span>
+                </div>
+
+                <div className="param-box">
+                  <div className="slider-header">
+                    <label className="param-label" htmlFor="scoreSlider">
+                      Điểm Đạt Chuẩn Tối Thiểu (Auto-Pass Threshold)
+                    </label>
+                    <span className="score-pill mono-text" id="scoreValueDisplay">
+                      {selectedRule.compliance_threshold} / 100
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    id="scoreSlider"
+                    className="range-slider"
+                    min="50"
+                    max="100"
+                    value={selectedRule.compliance_threshold}
+                    onChange={(e) => handleThresholdChange(e.target.value)}
+                  />
+                  <div className="threshold-legend">
+                    <span className="legend-item legend-danger">&lt; 70: Chặn tự động</span>
+                    <span className="legend-item legend-warning">70–87: Duyệt thủ công</span>
+                    <span className="legend-item legend-success">&ge; 88: Tự động duyệt</span>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            {/* LIVE COMPLIANCE TESTER PANEL */}
+            <section className="panel tester-panel">
+              <div className="tester-header">
+                <div className="tester-title-group">
+                  <svg className="icon-brand" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <path d="M12 2L14.8 9.2L22 12L14.8 14.8L12 22L9.2 14.8L2 12L9.2 9.2L12 2Z" />
+                  </svg>
+                  <h2 className="panel-title-sm">BỘ KIỂM THỬ TUÂN THỦ TỨC THÌ (LIVE COMPLIANCE TESTER)</h2>
+                </div>
+
+                <div className="sample-actions">
+                  <span className="sample-label">Mẫu thử nhanh:</span>
+                  <button
+                    type="button"
+                    className="btn-chip"
+                    id="loadViolationSample"
+                    onClick={() => {
+                      const sample = 'Sản phẩm cam kết 100% trị dứt điểm và hiệu quả số 1 thị trường chỉ sau 24h!';
+                      setComplianceText(sample);
+                      runComplianceScan(sample);
+                    }}
                   >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                      <path d="m9 12 2 2 4-4"/>
-                    </svg>
-                    <span>Quét Tuân Thủ Ngay</span>
+                    Mẫu vi phạm
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-chip"
+                    id="loadStandardSample"
+                    onClick={() => {
+                      const sample = 'Sản phẩm chính hãng giúp hỗ trợ cải thiện rõ rệt theo đúng thông số công bố sau 4 tuần sử dụng.';
+                      setComplianceText(sample);
+                      runComplianceScan(sample);
+                    }}
+                  >
+                    Mẫu đạt chuẩn
                   </button>
                 </div>
               </div>
 
-              {/* Diagnostic Output Column */}
-              <div className="tester-result-col">
-                <div className="result-header">
-                  <div className="result-status-group">
-                    <span className={`badge ${scanResult.passed ? 'badge-success' : 'badge-danger'}`}>
-                      {scanResult.passed ? 'ĐẠT CHUẨN TUÂN THỦ' : 'VI PHẠM QUY TẮC'}
+              <div className="tester-body">
+                {/* Input Column */}
+                <div className="tester-input-col">
+                  <label htmlFor="complianceInput" className="sub-label">Bản thảo nội dung cần kiểm tra</label>
+                  <textarea
+                    id="complianceInput"
+                    className="tester-textarea"
+                    rows="4"
+                    value={complianceText}
+                    onChange={(e) => {
+                      setComplianceText(e.target.value);
+                    }}
+                  />
+
+                  <div className="tester-toolbar">
+                    <span className="char-counter mono-text">
+                      {charCount} ký tự &bull; {wordCount} từ
                     </span>
-                    <span className="mono-text result-rule-ref">{selectedRule.code}</span>
-                  </div>
-                  <div className="result-score-box">
-                    <span className="score-label">Điểm tuân thủ:</span>
-                    <strong className={`score-number mono-text ${scanResult.passed ? 'score-pass' : 'score-fail'}`}>
-                      {scanResult.score}/100
-                    </strong>
-                    <span className="score-req mono-text">
-                      (Yêu cầu &ge; {selectedRule.compliance_threshold})
-                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      id="runScanBtn"
+                      onClick={() => runComplianceScan()}
+                    >
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                        <path d="m9 12 2 2 4-4" />
+                      </svg>
+                      <span>Quét Tuân Thủ Ngay</span>
+                    </button>
                   </div>
                 </div>
 
-                {/* Highlighted Violations & Missing Keywords */}
-                <div className="diagnostic-list">
-                  {scanResult.violations.length > 0 ? (
-                    <div className="diag-item diag-danger">
+                {/* Diagnostic Output Column */}
+                <div className="tester-result-col">
+                  <div className="result-header">
+                    <div className="result-status-group">
+                      <span className={`badge ${scanResult.passed ? 'badge-success' : 'badge-danger'}`}>
+                        {scanResult.passed ? 'ĐẠT CHUẨN TUÂN THỦ' : 'VI PHẠM QUY TẮC'}
+                      </span>
+                      <span className="mono-text result-rule-ref">{selectedRule.code}</span>
+                    </div>
+                    <div className="result-score-box">
+                      <span className="score-label">Điểm tuân thủ:</span>
+                      <strong className={`score-number mono-text ${scanResult.passed ? 'score-pass' : 'score-fail'}`}>
+                        {scanResult.score}/100
+                      </strong>
+                      <span className="score-req mono-text">
+                        (Yêu cầu &ge; {selectedRule.compliance_threshold})
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Highlighted Violations & Missing Keywords */}
+                  <div className="diagnostic-list">
+                    {scanResult.violations.length > 0 ? (
+                      <div className="diag-item diag-danger">
+                        <span className="diag-badge">
+                          Từ cấm phát hiện ({scanResult.violations.length})
+                        </span>
+                        <p className="diag-text">
+                          Phát hiện cụm từ vi phạm:&nbsp;
+                          {scanResult.violations.map((v, i) => (
+                            <span key={i}>
+                              <mark className="hl-danger">{v}</mark>
+                              {i < scanResult.violations.length - 1 ? ', ' : '.'}
+                            </span>
+                          ))}
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="diag-item diag-success">
+                        <span className="diag-badge">Từ cấm: An toàn</span>
+                        <p className="diag-text">Không phát hiện từ ngữ tuyệt đối hóa hoặc vi phạm luật Dược mỹ phẩm.</p>
+                      </div>
+                    )}
+
+                    <div className={`diag-item ${scanResult.missingMandatory.length > 0 ? 'diag-warning' : 'diag-success'}`}>
                       <span className="diag-badge">
-                        Từ cấm phát hiện ({scanResult.violations.length})
+                        Từ khóa bắt buộc ({scanResult.matchedMandatory.length}/{selectedRule.mandatory_list.length})
                       </span>
                       <p className="diag-text">
-                        Phát hiện cụm từ vi phạm:&nbsp;
-                        {scanResult.violations.map((v, i) => (
-                          <span key={i}>
-                            <mark className="hl-danger">{v}</mark>
-                            {i < scanResult.violations.length - 1 ? ', ' : '.'}
+                        {scanResult.matchedMandatory.length > 0 && (
+                          <span>
+                            Đã có: {scanResult.matchedMandatory.map((kw, i) => (
+                              <span key={i} className="kw-ok">
+                                {kw}{i < scanResult.matchedMandatory.length - 1 ? ', ' : ''}
+                              </span>
+                            ))}
                           </span>
-                        ))}
+                        )}
+                        {scanResult.missingMandatory.length > 0 && (
+                          <span>
+                            {scanResult.matchedMandatory.length > 0 ? ' • ' : ''}
+                            Còn thiếu: {scanResult.missingMandatory.map((kw, i) => (
+                              <span key={i} className="kw-missing">
+                                {kw}{i < scanResult.missingMandatory.length - 1 ? ', ' : ''}
+                              </span>
+                            ))}
+                          </span>
+                        )}
                       </p>
                     </div>
-                  ) : (
-                    <div className="diag-item diag-success">
-                      <span className="diag-badge">Từ cấm: An toàn</span>
-                      <p className="diag-text">Không phát hiện từ ngữ tuyệt đối hóa hoặc vi phạm luật Dược mỹ phẩm.</p>
-                    </div>
-                  )}
+                  </div>
 
-                  <div className={`diag-item ${scanResult.missingMandatory.length > 0 ? 'diag-warning' : 'diag-success'}`}>
-                    <span className="diag-badge">
-                      Từ khóa bắt buộc ({scanResult.matchedMandatory.length}/{selectedRule.mandatory_list.length})
-                    </span>
-                    <p className="diag-text">
-                      {scanResult.matchedMandatory.length > 0 && (
-                        <span>
-                          Đã có: {scanResult.matchedMandatory.map((kw, i) => (
-                            <span key={i} className="kw-ok">
-                              {kw}{i < scanResult.matchedMandatory.length - 1 ? ', ' : ''}
-                            </span>
-                          ))}
-                        </span>
-                      )}
-                      {scanResult.missingMandatory.length > 0 && (
-                        <span>
-                          {scanResult.matchedMandatory.length > 0 ? ' • ' : ''}
-                          Còn thiếu: {scanResult.missingMandatory.map((kw, i) => (
-                            <span key={i} className="kw-missing">
-                              {kw}{i < scanResult.missingMandatory.length - 1 ? ', ' : ''}
-                            </span>
-                          ))}
-                        </span>
-                      )}
+                  {/* AI Safe Rewrite Suggestion */}
+                  <div className="ai-rewrite-box">
+                    <div className="rewrite-top">
+                      <span className="rewrite-title">
+                        &#10024; Gợi ý viết lại an toàn (Chuẩn Tone Chuyên gia &amp; Thân thiện):
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-copy"
+                        id="applyRewriteBtn"
+                        onClick={() => {
+                          setComplianceText(scanResult.rewrite);
+                          setTimeout(() => runComplianceScan(scanResult.rewrite), 100);
+                        }}
+                      >
+                        Áp dụng câu này
+                      </button>
+                    </div>
+                    <p className="rewrite-content" id="rewriteText">
+                      "{scanResult.rewrite}"
                     </p>
                   </div>
                 </div>
-
-                {/* AI Safe Rewrite Suggestion */}
-                <div className="ai-rewrite-box">
-                  <div className="rewrite-top">
-                    <span className="rewrite-title">
-                      &#10024; Gợi ý viết lại an toàn (Chuẩn Tone Chuyên gia &amp; Thân thiện):
-                    </span>
-                    <button 
-                      type="button" 
-                      className="btn-copy" 
-                      id="applyRewriteBtn"
-                      onClick={() => {
-                        setComplianceText(scanResult.rewrite);
-                        setTimeout(() => runComplianceScan(scanResult.rewrite), 100);
-                      }}
-                    >
-                      Áp dụng câu này
-                    </button>
-                  </div>
-                  <p className="rewrite-content" id="rewriteText">
-                    "{scanResult.rewrite}"
-                  </p>
-                </div>
               </div>
-            </div>
-          </section>
+            </section>
 
           </>)}
 
@@ -996,7 +1007,7 @@ export default function BrandRules({ currentUser = null }) {
               <div className="panel-header">
                 <div className="panel-title-group">
                   <svg className="icon-brand" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
                   </svg>
                   <h2 className="panel-title-sm">QUY TẮC TUÂN THỦ 3 LỚP — COMPLIANCE ENGINE</h2>
                 </div>
@@ -1036,7 +1047,7 @@ export default function BrandRules({ currentUser = null }) {
                               ))}
                             </div>
                           )}
-                          <p className="compliance-rule-suggestion">💡 {rule.suggestion}</p>
+                          <p className="compliance-rule-suggestion"><strong className="mono-text">Gợi ý:</strong> {rule.suggestion}</p>
                         </div>
                       );
                     })}
@@ -1051,7 +1062,7 @@ export default function BrandRules({ currentUser = null }) {
             <section className="panel compliance-rules-panel" style={{ padding: '20px' }}>
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200 mb-4">
                 <div>
-                  <h2 className="text-sm font-bold text-slate-900">🧠 Brand Memory — Các mẫu AI đã học (Dynamic Few-Shot RAG)</h2>
+                  <h2 className="text-sm font-bold text-slate-900">Brand Memory — Các mẫu AI đã học (Dynamic Few-Shot RAG)</h2>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Xem, tìm kiếm và gỡ bỏ các mẫu nội dung AI học từ chỉnh sửa của người dùng hoặc bài hiệu suất cao.
                     Quyền xóa yêu cầu vai trò Admin / Marketing Lead / Reviewer (hiện tại: <strong>{currentUser?.role || 'Chưa xác định'}</strong>).
@@ -1101,11 +1112,10 @@ export default function BrandRules({ currentUser = null }) {
               </div>
 
               {memoryNotice && (
-                <div className={`mb-3 px-3 py-2 rounded-lg text-xs font-semibold border ${
-                  memoryNotice.type === 'error'
-                    ? 'bg-rose-50 text-rose-700 border-rose-200'
-                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                }`}>
+                <div className={`mb-3 px-3 py-2 rounded-lg text-xs font-semibold border ${memoryNotice.type === 'error'
+                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                  : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  }`}>
                   {memoryNotice.text}
                 </div>
               )}
@@ -1123,11 +1133,10 @@ export default function BrandRules({ currentUser = null }) {
                       <div className="flex items-center justify-between gap-2 flex-wrap">
                         <div className="flex items-center gap-2 text-[11px]">
                           <span className="font-mono font-bold text-slate-500">#{mem.id}</span>
-                          <span className={`px-2 py-0.5 rounded-full font-semibold ${
-                            mem.memory_type === 'human_edit'
-                              ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                              : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                          }`}>
+                          <span className={`px-2 py-0.5 rounded-full font-semibold ${mem.memory_type === 'human_edit'
+                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                            : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            }`}>
                             {mem.memory_type || 'human_edit'}
                           </span>
                           {mem.channel && (
@@ -1175,7 +1184,7 @@ export default function BrandRules({ currentUser = null }) {
             <form onSubmit={handleCreateRule} className="space-y-3">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Tên bộ quy tắc</label>
-                <input 
+                <input
                   type="text"
                   required
                   value={newRuleName}
@@ -1186,7 +1195,7 @@ export default function BrandRules({ currentUser = null }) {
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Mô tả quy tắc</label>
-                <textarea 
+                <textarea
                   rows="2"
                   value={newRuleDesc}
                   onChange={(e) => setNewRuleDesc(e.target.value)}

@@ -1,13 +1,13 @@
 import React, { useState, useEffect } from 'react';
-import { 
-  Settings, 
-  Key, 
-  Users, 
-  Database, 
-  Activity, 
-  Cpu, 
-  RefreshCw, 
-  Save, 
+import {
+  Settings,
+  Key,
+  Users,
+  Database,
+  Activity,
+  Cpu,
+  RefreshCw,
+  Save,
   Lock,
   Plus,
   Trash2,
@@ -21,9 +21,9 @@ import {
   CheckCircle2
 } from 'lucide-react';
 
-import { fetchUsers, fetchStats, fetchApiKeysConfig, createUserApi, deleteUserApi, saveApiKeysApi, clearCacheApi } from '../api';
+import { fetchUsers, fetchStats, fetchApiKeysConfig, createUserApi, deleteUserApi, saveApiKeysApi, clearCacheApi, fetchChannelsStatus, saveChannelConfigApi, testChannelConnectionApi, fetchDatabaseConfig, testDatabaseConfigApi, saveDatabaseConfigApi } from '../api';
 
-export default function AdminPortal({ currentUser, onSwitchUser }) {
+export default function AdminPortal({ currentUser }) {
   const [activeTab, setActiveTab] = useState('users');
   const [apiKeySaved, setApiKeySaved] = useState(false);
   const [cacheCleared, setCacheCleared] = useState(false);
@@ -33,7 +33,32 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
   // Form states (không lưu hoặc gán sẵn API key bí mật ở Frontend)
   const [geminiKey, setGeminiKey] = useState('');
   const [keyConfigStatus, setKeyConfigStatus] = useState(null);
+  const [channelsStatus, setChannelsStatus] = useState(null);
+  const [channelForm, setChannelForm] = useState({
+    fb_page_id: '',
+    fb_page_access_token: '',
+    wp_site_url: '',
+    wp_username: '',
+    wp_app_password: '',
+    webhook_publish_url: '',
+    webhook_secret: '',
+  });
+  const [channelTestMsg, setChannelTestMsg] = useState(null);
+  const [testingChannel, setTestingChannel] = useState(null);
   const [adminActionMsg, setAdminActionMsg] = useState(null);
+
+  // Trạng thái & cấu hình kết nối Database (PostgreSQL / SQLite)
+  const [dbConfig, setDbConfig] = useState(null);
+  const [dbForm, setDbForm] = useState({
+    pg_host: 'localhost',
+    pg_port: 5432,
+    pg_db: 'marketing_ai',
+    pg_user: 'postgres',
+    pg_password: '',
+    force_sqlite: false,
+  });
+  const [dbActionMsg, setDbActionMsg] = useState(null);
+  const [dbBusy, setDbBusy] = useState(false);
 
   const [systemStats, setSystemStats] = useState(null);
   const [users, setUsers] = useState([]);
@@ -42,24 +67,27 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
     username: '',
     name: '',
     email: '',
+    password: '',
     role: 'Content Creator'
   });
 
-  // Fetch users, real system stats & masked key configuration status from DB/backend
+  // Fetch users, real system stats, masked key configuration & channel publisher status from DB/backend
   useEffect(() => {
     async function loadAdminData() {
-      const [dbUsers, dbStats, dbKeyCfg] = await Promise.all([
+      const [dbUsers, dbStats, dbKeyCfg, dbChannels, dbCfg] = await Promise.all([
         fetchUsers(),
         fetchStats(),
         fetchApiKeysConfig(),
+        fetchChannelsStatus(),
+        fetchDatabaseConfig(),
       ]);
       if (Array.isArray(dbUsers)) {
         setUsers(dbUsers.map(u => ({
           ...u,
           initials: (u.name || u.username || 'U').split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase(),
           status: u.status || 'Active',
-          last_login: u.last_login || 'Đồng bộ DB',
-          two_fa: true
+          last_login: u.last_login || 'Chưa đăng nhập',
+          two_fa: Boolean(u.two_fa)
         })));
       }
       if (dbStats) {
@@ -67,6 +95,20 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
       }
       if (dbKeyCfg) {
         setKeyConfigStatus(dbKeyCfg);
+      }
+      if (dbChannels) {
+        setChannelsStatus(dbChannels);
+      }
+      if (dbCfg) {
+        setDbConfig(dbCfg);
+        setDbForm(prev => ({
+          ...prev,
+          pg_host: dbCfg.pg_host || 'localhost',
+          pg_port: dbCfg.pg_port || 5432,
+          pg_db: dbCfg.pg_db || 'marketing_ai',
+          pg_user: dbCfg.pg_user || 'postgres',
+          force_sqlite: Boolean(dbCfg.force_sqlite),
+        }));
       }
     }
     loadAdminData();
@@ -103,35 +145,101 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
 
   const handleAddUser = async (e) => {
     e.preventDefault();
+    setAdminActionMsg(null);
     if (!newUser.username.trim() || !newUser.name.trim()) return;
+    if (!newUser.password || newUser.password.trim().length < 6) {
+      setAdminActionMsg({ type: 'err', text: 'Mật khẩu tài khoản mới phải có tối thiểu 6 ký tự.' });
+      return;
+    }
 
-    const initials = newUser.name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase() || 'US';
-
-    const created = {
-      id: Date.now(),
-      initials,
-      username: newUser.username,
-      name: newUser.name,
-      email: newUser.email || `${newUser.username}@aura.ai`,
+    const res = await createUserApi({
+      username: newUser.username.trim(),
+      name: newUser.name.trim(),
+      email: (newUser.email || '').trim() || `${newUser.username.trim()}@aura.ai`,
       role: newUser.role,
-      status: 'Active',
-      last_login: 'Vừa tạo',
-      two_fa: true
-    };
-
-    setUsers([...users, created]);
-    setShowAddUserModal(false);
-    
-    // Persist to DB
-    await createUserApi({
-      username: newUser.username,
-      full_name: newUser.name,
-      email: newUser.email || `${newUser.username}@aura.ai`,
-      role: newUser.role,
-      password_hash: '123456'
+      password: newUser.password.trim(),
     });
+    if (res?.error) {
+      setAdminActionMsg({ type: 'err', text: res.detail || 'Chỉ Admin mới có quyền thêm tài khoản mới.' });
+      return;
+    }
 
-    setNewUser({ username: '', name: '', email: '', role: 'Content Creator' });
+    const dbUsers = await fetchUsers();
+    if (Array.isArray(dbUsers)) {
+      setUsers(dbUsers.map(u => ({
+        ...u,
+        initials: (u.name || u.username || 'U').split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase(),
+        status: u.status || 'Active',
+        last_login: u.last_login || 'Chưa đăng nhập',
+        two_fa: Boolean(u.two_fa)
+      })));
+    }
+    setShowAddUserModal(false);
+    setNewUser({ username: '', name: '', email: '', password: '', role: 'Content Creator' });
+    setAdminActionMsg({ type: 'ok', text: `Đã tạo tài khoản "${newUser.username.trim()}" thành công trong CSDL.` });
+  };
+
+  const handleSaveChannels = async (e) => {
+    e.preventDefault();
+    setChannelTestMsg(null);
+    const res = await saveChannelConfigApi(channelForm);
+    if (res?.error) {
+      setChannelTestMsg({ type: 'err', text: res.detail || 'Không lưu được cấu hình kênh (yêu cầu quyền Admin).' });
+      return;
+    }
+    setChannelTestMsg({ type: 'ok', text: res.message || 'Đã lưu cấu hình kênh xuất bản an toàn vào backend.' });
+    setChannelForm(prev => ({ ...prev, fb_page_access_token: '', wp_app_password: '', webhook_secret: '' }));
+    const [refreshedCfg, refreshedCh] = await Promise.all([fetchApiKeysConfig(), fetchChannelsStatus()]);
+    if (refreshedCfg) setKeyConfigStatus(refreshedCfg);
+    if (refreshedCh) setChannelsStatus(refreshedCh);
+  };
+
+  const handleTestChannel = async (chKey) => {
+    setTestingChannel(chKey);
+    setChannelTestMsg(null);
+    const res = await testChannelConnectionApi(chKey, channelForm);
+    setTestingChannel(null);
+    if (res && res.ok) {
+      setChannelTestMsg({ type: 'ok', text: `[${chKey}] Kết nối thành công: ${res.message || res.target_name || 'OK'}` });
+    } else {
+      setChannelTestMsg({ type: 'err', text: `[${chKey}] ${res?.detail || res?.message || 'Chưa kết nối được kênh.'}` });
+    }
+  };
+
+  const handleTestDb = async () => {
+    setDbBusy(true);
+    setDbActionMsg(null);
+    const res = await testDatabaseConfigApi({
+      ...dbForm,
+      pg_port: Number(dbForm.pg_port) || 5432,
+    });
+    setDbBusy(false);
+    if (res && res.ok) {
+      setDbActionMsg({ type: 'ok', text: `${res.message} (${res.version || 'PostgreSQL'})` });
+    } else {
+      setDbActionMsg({ type: 'err', text: res?.detail || res?.message || 'Không kết nối được PostgreSQL.' });
+    }
+  };
+
+  const handleSaveDb = async (e) => {
+    e.preventDefault();
+    setDbBusy(true);
+    setDbActionMsg(null);
+    const res = await saveDatabaseConfigApi({
+      ...dbForm,
+      pg_port: Number(dbForm.pg_port) || 5432,
+    });
+    setDbBusy(false);
+    if (res?.error) {
+      setDbActionMsg({ type: 'err', text: res.detail || 'Lưu cấu hình cơ sở dữ liệu thất bại.' });
+      return;
+    }
+    setDbActionMsg({ type: 'ok', text: `${res.message || 'Đã kết nối lại DB thành công!'} Đang làm mới dữ liệu...` });
+    setDbForm(prev => ({ ...prev, pg_password: '' }));
+    const [refStats, refCfg] = await Promise.all([fetchStats(), fetchDatabaseConfig()]);
+    if (refStats) setSystemStats(refStats);
+    if (refCfg) setDbConfig(refCfg);
+    setTimeout(() => window.location.reload(), 900);
   };
 
   const handleDeleteUser = async (id) => {
@@ -144,7 +252,7 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
     setUsers(users.filter(u => u.id !== id));
   };
 
-  const filteredUsers = users.filter(u => 
+  const filteredUsers = users.filter(u =>
     u.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
     u.email.toLowerCase().includes(searchTerm.toLowerCase()) ||
     u.role.toLowerCase().includes(searchTerm.toLowerCase())
@@ -152,180 +260,189 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
 
   return (
     <div className="space-y-6">
-      
-      {/* ------------------------------------------------------------ */}
-      {/* SCREEN HEADER WITH METADATA & GLOBAL TRIGGERS                */}
-      {/* ------------------------------------------------------------ */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-3 border-b border-slate-200/80">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 tracking-tight">
-            Quản trị Hệ thống
-          </h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Giám sát tài nguyên suy luận LLM, bảo mật phân quyền RBAC đa cấp và quản lý cấu hình kết nối lưu trữ tập trung.
-          </p>
-        </div>
 
-        <div className="flex items-center gap-2.5">
-          <button 
-            onClick={handleClearCache}
-            className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-200 text-slate-700 px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-xs transition"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${cacheCleared ? 'animate-spin' : ''}`} />
-            <span>{cacheCleared ? 'Đã xóa Cache thành công ✓' : 'Xóa Bộ Nhớ Cache'}</span>
-          </button>
+      {/* SCREEN HEADER BANNER */}
+      <div className="swatch-header-banner">
+        <div className="h-[4px] bg-gradient-to-r from-[#5B7CFA] via-[#A78BFA] to-[#34D399]" aria-hidden="true" />
+        <div className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div>
+            <h1 className="text-[22px] font-extrabold text-[#12241F] tracking-tight leading-tight">
+              Quản trị Hệ thống
+            </h1>
+            <p className="text-xs text-[#4D645C] mt-1">
+              Giám sát tài nguyên suy luận LLM, bảo mật phân quyền RBAC đa cấp và quản lý cấu hình kết nối lưu trữ tập trung.
+            </p>
+          </div>
 
-          <button 
-            onClick={() => {
-              const headers = 'ID,Tên,Username,Vai trò,Email,Trạng thái,2FA\n';
-              const rows = users.map(u => `"${u.id}","${u.name}","${u.username}","${u.role}","${u.email}","${u.status}","${u.two_fa ? 'Bật' : 'Tắt'}"`).join('\n');
-              const blob = new Blob([headers + rows], { type: 'text/csv;charset=utf-8;' });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `AuraAI_System_Audit_${new Date().toISOString().slice(0, 10)}.csv`;
-              a.click();
-            }}
-            className="inline-flex items-center gap-1.5 bg-[#3525CD] hover:bg-indigo-800 text-white px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-xs transition active:scale-95"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5" />
-            <span>Export System Audit (.xlsx)</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              onClick={handleClearCache}
+              className="inline-flex items-center gap-1.5 bg-white hover:bg-[#F5F8F6] border border-[#CFD9D3] hover:border-[#14332B] text-[#14332B] px-3.5 py-2 rounded-[8px] font-bold text-xs transition cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-[#546A61] ${cacheCleared ? 'animate-spin' : ''}`} />
+              <span>{cacheCleared ? 'Đã xóa Cache thành công ✓' : 'Xóa Bộ Nhớ Cache'}</span>
+            </button>
+
+            <button
+              onClick={() => {
+                const headers = 'ID,Tên,Username,Vai trò,Email,Trạng thái,2FA\n';
+                const rows = users.map(u => `"${u.id}","${u.name}","${u.username}","${u.role}","${u.email}","${u.status}","${u.two_fa ? 'Bật' : 'Tắt'}"`).join('\n');
+                const blob = new Blob([headers + rows], { type: 'text/csv;charset=utf-8;' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `AuraAI_System_Audit_${new Date().toISOString().slice(0, 10)}.csv`;
+                a.click();
+              }}
+              className="swatch-btn-coral inline-flex items-center gap-1.5 px-3.5 py-2 text-xs cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <span>Export System Audit (.csv)</span>
+            </button>
+          </div>
         </div>
       </div>
 
-      {/* ------------------------------------------------------------ */}
-      {/* TOP KPI STATS (4 CARDS)                                      */}
-      {/* ------------------------------------------------------------ */}
+      {/* TOP KPI SWATCH SHEETS (4 CARDS) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        
+
         {/* Stat 1: System Health */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2">
-          <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-400 uppercase">
-            <span>TRẠNG THÁI HỆ THỐNG</span>
-            <span className="w-6 h-6 rounded-md bg-emerald-100 text-emerald-700 flex items-center justify-center">
-              <Activity className="w-3.5 h-3.5" />
-            </span>
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-black text-slate-900 tracking-tight">
-              {systemStats ? systemStats.system_health : 'Chưa kết nối'}
-            </span>
-            <span className="text-xs font-mono font-bold text-emerald-600">
-              {systemStats ? `${systemStats.campaigns_count ?? 0} chiến dịch` : 'API offline'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
-            <span className="flex items-center gap-1">
-              <span className={`w-1.5 h-1.5 rounded-full ${systemStats ? 'bg-emerald-500' : 'bg-slate-400'}`} />
-              {systemStats ? `${systemStats.posts_count ?? 0} bài viết trong DB` : 'Chờ /api/stats'}
-            </span>
-            <span className="text-emerald-700 font-bold">
-              {systemStats ? `${systemStats.outages ?? 0} Outages` : '--'}
-            </span>
+        <div className="swatch-sheet">
+          <div className="h-[4px] bg-[#0D7A5F]" aria-hidden="true" />
+          <div className="p-5 space-y-2.5">
+            <div className="flex items-center justify-between text-[10.5px] font-mono font-bold text-[#4D645C] uppercase">
+              <span>TRẠNG THÁI HỆ THỐNG</span>
+              <span className="w-6 h-6 rounded-[6px] bg-[#EAF5F0] border border-[#B9DFD0] text-[#0D7A5F] flex items-center justify-center">
+                <Activity className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="flex items-baseline gap-2 flex-wrap">
+              <span className="swatch-kpi-value text-[28px] text-[#12241F]">
+                {systemStats ? systemStats.system_health : 'Chưa kết nối'}
+              </span>
+              <span className="text-[11px] font-mono font-bold text-[#0D7A5F]">
+                {systemStats ? `${systemStats.campaigns_count ?? 0} chiến dịch` : 'API offline'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[10.5px] font-mono text-[#546A61] pt-2 border-t border-dashed border-[#D3DCD7]">
+              <span className="flex items-center gap-1.5">
+                <span className={`w-1.5 h-1.5 rounded-full ${systemStats ? 'bg-[#0D7A5F]' : 'bg-[#80938A]'}`} />
+                {systemStats ? `${systemStats.posts_count ?? 0} bài viết trong DB` : 'Chờ /api/stats'}
+              </span>
+              <span className="text-[#095C47] font-bold">
+                {systemStats ? `${systemStats.outages ?? 0} Outages` : '--'}
+              </span>
+            </div>
           </div>
         </div>
 
         {/* Stat 2: LLM Tokens */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2">
-          <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-400 uppercase">
-            <span>TOTAL LLM TOKENS USED</span>
-            <span className="w-6 h-6 rounded-md bg-indigo-100 text-[#3525CD] flex items-center justify-center">
-              <Cpu className="w-3.5 h-3.5" />
-            </span>
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-black text-slate-900 tracking-tight">
-              {systemStats
-                ? (systemStats.total_tokens_used >= 1000000
+        <div className="swatch-sheet">
+          <div className="h-[4px] bg-[#D94826]" aria-hidden="true" />
+          <div className="p-5 space-y-2.5">
+            <div className="flex items-center justify-between text-[10.5px] font-mono font-bold text-[#4D645C] uppercase">
+              <span>TOTAL LLM TOKENS USED</span>
+              <span className="w-6 h-6 rounded-[6px] bg-[#FEF3F0] border border-[#F8C5B6] text-[#C43E1F] flex items-center justify-center">
+                <Cpu className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="flex items-baseline gap-2 flex-wrap">
+              <span className="swatch-kpi-value text-[32px] text-[#12241F]">
+                {systemStats
+                  ? (systemStats.total_tokens_used >= 1000000
                     ? `${(systemStats.total_tokens_used / 1000000).toFixed(2)}M`
                     : systemStats.total_tokens_used >= 1000
                       ? `${(systemStats.total_tokens_used / 1000).toFixed(1)}K`
                       : String(systemStats.total_tokens_used ?? 0))
-                : 'Chưa có dữ liệu'}
-            </span>
-            {systemStats && (
-              <span className="text-xs font-mono font-bold text-[#3525CD]">({systemStats.token_cost || '$0.0000'})</span>
-            )}
-          </div>
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
-            <span>Nguồn: bảng ai_jobs</span>
-            <span className="text-indigo-600 font-bold">Real DB</span>
+                  : 'Chưa có dữ liệu'}
+              </span>
+              {systemStats && (
+                <span className="text-[11px] font-mono font-bold text-[#C43E1F]">({systemStats.token_cost || '$0.0000'})</span>
+              )}
+            </div>
+            <div className="flex items-center justify-between text-[10.5px] font-mono text-[#546A61] pt-2 border-t border-dashed border-[#D3DCD7]">
+              <span>Nguồn: bảng ai_jobs</span>
+              <span className="text-[#14332B] font-bold">Real DB</span>
+            </div>
           </div>
         </div>
 
         {/* Stat 3: Active Users */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2">
-          <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-400 uppercase">
-            <span>ACTIVE USERS (LIVE)</span>
-            <span className="w-6 h-6 rounded-md bg-cyan-100 text-cyan-800 flex items-center justify-center">
-              <Users className="w-3.5 h-3.5" />
-            </span>
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-3xl font-black text-slate-900 tracking-tight">
-              {systemStats ? systemStats.active_users : users.length}
-            </span>
-            <span className="text-xs font-mono text-slate-400 font-bold">tài khoản DB</span>
-          </div>
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
-            <span>Đồng bộ từ bảng users</span>
-            <span className="text-emerald-700 font-bold">Live SQL</span>
+        <div className="swatch-sheet">
+          <div className="h-[4px] bg-[#D99B26]" aria-hidden="true" />
+          <div className="p-5 space-y-2.5">
+            <div className="flex items-center justify-between text-[10.5px] font-mono font-bold text-[#4D645C] uppercase">
+              <span>ACTIVE USERS (LIVE)</span>
+              <span className="w-6 h-6 rounded-[6px] bg-[#FEF5E6] border border-[#F2D09B] text-[#B45309] flex items-center justify-center">
+                <Users className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="swatch-kpi-value text-[32px] text-[#12241F]">
+                {systemStats ? systemStats.active_users : users.length}
+              </span>
+              <span className="text-[11px] font-mono text-[#546A61] font-bold">tài khoản DB</span>
+            </div>
+            <div className="flex items-center justify-between text-[10.5px] font-mono text-[#546A61] pt-2 border-t border-dashed border-[#D3DCD7]">
+              <span>Đồng bộ từ bảng users</span>
+              <span className="text-[#095C47] font-bold">Live SQL</span>
+            </div>
           </div>
         </div>
 
         {/* Stat 4: Connected DB */}
-        <div className="bg-white p-5 rounded-2xl border border-slate-200/90 shadow-2xs space-y-2">
-          <div className="flex items-center justify-between text-xs font-mono font-bold text-slate-400 uppercase">
-            <span>CONNECTED DATABASE</span>
-            <span className="w-6 h-6 rounded-md bg-purple-100 text-purple-700 flex items-center justify-center">
-              <Database className="w-3.5 h-3.5" />
-            </span>
-          </div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-2xl font-black text-slate-900 tracking-tight">
-              {systemStats ? systemStats.database_engine : 'Chưa kết nối'}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 pt-1 border-t border-slate-100">
-            <span className={`flex items-center gap-1 font-bold ${systemStats ? 'text-emerald-600' : 'text-slate-400'}`}>
-              <span className={`w-1.5 h-1.5 rounded-full ${systemStats ? 'bg-emerald-500' : 'bg-slate-400'}`} />
-              {systemStats ? 'Connected' : 'Pending'}
-            </span>
-            <span>{systemStats ? `Latency: ${systemStats.db_latency_ms}ms` : 'Latency: --'}</span>
+        <div className="swatch-sheet">
+          <div className="h-[4px] bg-gradient-to-r from-[#5B7CFA] to-[#38BDF8]" aria-hidden="true" />
+          <div className="p-5 space-y-2.5">
+            <div className="flex items-center justify-between text-[10.5px] font-mono font-bold text-[#4D645C] uppercase">
+              <span>CONNECTED DATABASE</span>
+              <span className="w-6 h-6 rounded-[6px] bg-[#ECF4F1] border border-[#B0CFC3] text-[#14332B] flex items-center justify-center">
+                <Database className="w-3.5 h-3.5" />
+              </span>
+            </div>
+            <div className="flex items-baseline gap-2">
+              <span className="swatch-kpi-value text-[24px] text-[#12241F] truncate">
+                {systemStats ? systemStats.database_engine : 'Chưa kết nối'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[10.5px] font-mono text-[#546A61] pt-2 border-t border-dashed border-[#D3DCD7]">
+              <span className={`flex items-center gap-1.5 font-bold ${systemStats ? 'text-[#0D7A5F]' : 'text-[#677E76]'}`}>
+                <span className={`w-1.5 h-1.5 rounded-full ${systemStats ? 'bg-[#0D7A5F]' : 'bg-[#80938A]'}`} />
+                {systemStats ? 'Connected' : 'Pending'}
+              </span>
+              <span>{systemStats ? `Latency: ${systemStats.db_latency_ms}ms` : 'Latency: --'}</span>
+            </div>
           </div>
         </div>
 
       </div>
 
-      {/* ------------------------------------------------------------ */}
-      {/* SECTION TABS                                                 */}
-      {/* ------------------------------------------------------------ */}
-      <div className="bg-white p-1.5 rounded-xl border border-slate-200/90 shadow-2xs flex items-center gap-1.5 w-fit">
+      {/* SECTION TABS */}
+      <div className="bg-[#EBF2FF] p-1 rounded-[10px] border border-[#CFE0FF] flex flex-wrap items-center gap-1 w-fit">
         <button
           onClick={() => setActiveTab('users')}
-          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
-            activeTab === 'users' ? 'bg-[#4F46E5] text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
+          className={`flex items-center gap-1.5 px-3.5 py-2 rounded-[8px] text-xs font-bold transition cursor-pointer ${
+            activeTab === 'users' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A] hover:bg-white/80'
           }`}
         >
           <Users className="w-3.5 h-3.5" />
-          <span>Quản lý Tài Khoản & RBAC ({users.length})</span>
+          <span>Quản lý Tài Khoản &amp; RBAC ({users.length})</span>
         </button>
 
         <button
           onClick={() => setActiveTab('keys')}
-          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
-            activeTab === 'keys' ? 'bg-[#4F46E5] text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
+          className={`flex items-center gap-1.5 px-3.5 py-2 rounded-[8px] text-xs font-bold transition cursor-pointer ${
+            activeTab === 'keys' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A] hover:bg-white/80'
           }`}
         >
           <Key className="w-3.5 h-3.5" />
-          <span>Cấu hình API Keys & Kênh Mạng Xã Hội</span>
+          <span>Cấu hình API Keys &amp; Kênh Mạng Xã Hội</span>
         </button>
 
         <button
           onClick={() => setActiveTab('db')}
-          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
-            activeTab === 'db' ? 'bg-[#4F46E5] text-white shadow-xs' : 'text-slate-600 hover:bg-slate-100'
+          className={`flex items-center gap-1.5 px-3.5 py-2 rounded-[8px] text-xs font-bold transition cursor-pointer ${
+            activeTab === 'db' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A] hover:bg-white/80'
           }`}
         >
           <Database className="w-3.5 h-3.5" />
@@ -356,13 +473,13 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
                   placeholder="Tìm theo tên, email hoặc vai trò..."
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
-                  className="pl-8 pr-3 py-1.5 bg-[#F2F3FF] border border-transparent rounded-lg text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-indigo-400 focus:bg-white transition w-60"
+                  className="pl-8 pr-3 py-1.5 bg-[#EBF0ED] border border-transparent rounded-lg text-xs text-slate-800 placeholder-slate-400 focus:outline-none focus:border-indigo-400 focus:bg-white transition w-60"
                 />
               </div>
 
-              <button 
+              <button
                 onClick={() => setShowAddUserModal(true)}
-                className="inline-flex items-center gap-1.5 bg-[#3525CD] hover:bg-indigo-800 text-white px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-xs transition active:scale-95"
+                className="inline-flex items-center gap-1.5 bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-[0_3px_10px_rgba(67,97,238,0.28)] transition active:scale-95"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Thêm Thành Viên</span>
@@ -374,7 +491,7 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead>
-                <tr className="bg-[#F2F3FF] text-[#464555] font-mono text-[11px] font-bold uppercase rounded-lg">
+                <tr className="bg-[#EBF0ED] text-[#273C34] font-mono text-[11px] font-bold uppercase rounded-lg">
                   <th className="py-2.5 px-3 rounded-l-lg">NHÂN VIÊN / USER</th>
                   <th className="py-2.5 px-3">VAI TRÒ (ROLE)</th>
                   <th className="py-2.5 px-3">TRẠNG THÁI</th>
@@ -388,23 +505,23 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
                   <tr key={u.id} className="hover:bg-slate-50 transition font-medium">
                     <td className="py-3 px-3">
                       <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-xl bg-[#4F46E5] text-white flex items-center justify-center font-mono font-bold text-xs shadow-2xs">
+                        <div className="w-8 h-8 rounded-xl bg-[#C43E1F] text-white flex items-center justify-center font-mono font-bold text-xs shadow-2xs">
                           {u.initials}
                         </div>
                         <div>
-                          <div className="font-bold text-slate-900">{u.name}</div>
-                          <div className="text-[11px] text-slate-400 font-mono">{u.email}</div>
+                          <div className="font-bold text-[#12241F]">{u.name}</div>
+                          <div className="text-[11px] text-[#4D645C] font-mono">{u.email}</div>
                         </div>
                       </div>
                     </td>
 
                     <td className="py-3 px-3">
-                      <span className={`px-2.5 py-1 rounded-md font-mono text-[10px] font-bold ${
-                        u.role === 'System Admin' 
-                          ? 'bg-purple-100 text-purple-800' 
+                      <span className={`px-2.5 py-1 rounded-[5px] font-mono text-[10px] font-bold border ${
+                        u.role === 'Admin' || u.role === 'System Admin'
+                          ? 'bg-[#FEF3F0] text-[#9C2E14] border-[#F2C0B2]'
                           : u.role === 'Marketing Lead'
-                          ? 'bg-indigo-100 text-indigo-800'
-                          : 'bg-blue-100 text-blue-800'
+                            ? 'bg-[#ECF4F1] text-[#14332B] border-[#B0CFC3]'
+                            : 'bg-[#EAF5F0] text-[#095C47] border-[#B9DFD0]'
                       }`}>
                         {u.role}
                       </span>
@@ -441,16 +558,12 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
                             <span>Đang dùng</span>
                           </span>
                         ) : (
-                          <button 
-                            onClick={() => onSwitchUser && onSwitchUser(u)}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-bold text-[11px] transition cursor-pointer active:scale-95"
-                            title="Chuyển sang đăng nhập với tài khoản này"
-                          >
-                            <span>Chuyển tài khoản</span>
-                          </button>
+                          <span className="text-[10px] font-mono text-slate-400 px-2 py-1" title="Đăng xuất và đăng nhập bằng JWT để đổi tài khoản">
+                            JWT Protected
+                          </span>
                         )}
                         {u.username !== 'admin' && (
-                          <button 
+                          <button
                             onClick={() => handleDeleteUser(u.id)}
                             className="text-slate-400 hover:text-red-600 p-1.5 rounded-lg hover:bg-red-50 transition cursor-pointer"
                             title="Xóa thành viên"
@@ -550,7 +663,7 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
             <div className="pt-2 flex items-center justify-between">
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 bg-[#4F46E5] hover:bg-[#4338CA] text-white px-5 py-2.5 rounded-xl font-bold text-xs shadow-md shadow-indigo-500/20 transition active:scale-95"
+                className="inline-flex items-center gap-1.5 bg-[#C43E1F] hover:bg-[#A63318] text-white px-5 py-2.5 rounded-xl font-bold text-xs shadow-md shadow-indigo-500/20 transition active:scale-95"
               >
                 <Save className="w-3.5 h-3.5" />
                 <span>Cập nhật GEMINI_API_KEY (Admin)</span>
@@ -563,6 +676,139 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
               )}
             </div>
           </form>
+
+          {/* Kênh xuất bản Web & Fanpage (Facebook, WordPress, Webhook, YouTube, AuraAI Web) */}
+          <div className="pt-5 border-t border-slate-200 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="font-bold text-sm text-slate-900">
+                  Kết nối Kênh Đăng Bài Thật (Fanpage Facebook · Website WordPress · Custom Webhook · AuraAI Web)
+                </h4>
+                <p className="text-xs text-slate-500">
+                  Điền thông số kết nối thực tế và bấm Kiểm tra kết nối để đăng bài trực tiếp từ Studio &amp; Lịch đăng.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5 text-[11px]">
+                {['facebook_page', 'youtube_shorts', 'wordpress', 'webhook', 'aura_web'].map((ch) => (
+                  <button
+                    key={ch}
+                    type="button"
+                    disabled={testingChannel === ch}
+                    onClick={() => handleTestChannel(ch)}
+                    className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 border border-slate-200 font-semibold transition cursor-pointer disabled:opacity-50"
+                  >
+                    {testingChannel === ch ? 'Đang test...' : `Test ${ch}`}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {channelsStatus?.channels && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 text-[11px]">
+                {channelsStatus.channels.map(ch => (
+                  <div key={ch.id} className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
+                    <div className="flex items-center justify-between font-bold text-slate-800">
+                      <span>{ch.name}</span>
+                      <span className={`px-1.5 py-0.5 rounded font-mono text-[10px] ${ch.configured ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'}`}>
+                        {ch.configured ? 'Sẵn sàng' : 'Chưa cấu hình'}
+                      </span>
+                    </div>
+                    <p className="text-slate-500 leading-snug">{ch.note}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {channelTestMsg && (
+              <div className={`p-3 rounded-xl text-xs font-semibold border ${channelTestMsg.type === 'err' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+                {channelTestMsg.text}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveChannels} className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Facebook Page ID (`FB_PAGE_ID`)</label>
+                <input
+                  type="text"
+                  value={channelForm.fb_page_id}
+                  onChange={e => setChannelForm({ ...channelForm, fb_page_id: e.target.value })}
+                  placeholder="VD: 123456789012345"
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Facebook Page Access Token</label>
+                <input
+                  type="password"
+                  value={channelForm.fb_page_access_token}
+                  onChange={e => setChannelForm({ ...channelForm, fb_page_access_token: e.target.value })}
+                  placeholder="Dán Page Access Token mới (che bảo mật)"
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Website WordPress URL (`WP_SITE_URL`)</label>
+                <input
+                  type="url"
+                  value={channelForm.wp_site_url}
+                  onChange={e => setChannelForm({ ...channelForm, wp_site_url: e.target.value })}
+                  placeholder="https://website-cua-ban.com"
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">WP Username</label>
+                  <input
+                    type="text"
+                    value={channelForm.wp_username}
+                    onChange={e => setChannelForm({ ...channelForm, wp_username: e.target.value })}
+                    placeholder="admin"
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">WP App Password</label>
+                  <input
+                    type="password"
+                    value={channelForm.wp_app_password}
+                    onChange={e => setChannelForm({ ...channelForm, wp_app_password: e.target.value })}
+                    placeholder="xxxx xxxx xxxx"
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Custom Website / CMS Webhook URL</label>
+                <input
+                  type="url"
+                  value={channelForm.webhook_publish_url}
+                  onChange={e => setChannelForm({ ...channelForm, webhook_publish_url: e.target.value })}
+                  placeholder="https://hook.make.com/... hoặc https://cms.domain.com/api/posts"
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Webhook Secret (Ký HMAC-SHA256)</label>
+                <input
+                  type="password"
+                  value={channelForm.webhook_secret}
+                  onChange={e => setChannelForm({ ...channelForm, webhook_secret: e.target.value })}
+                  placeholder="Khóa bí mật ký X-AuraAI-Signature (tùy chọn)"
+                  className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                />
+              </div>
+              <div className="md:col-span-2">
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl font-bold text-xs shadow-sm transition cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Lưu cấu hình Kênh Xuất Bản (Admin)</span>
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       )}
 
@@ -599,6 +845,120 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
               </div>
             </div>
           </div>
+
+          {dbConfig?.last_pg_error && !dbConfig?.is_postgres && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-1">
+              <div className="font-bold flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>PostgreSQL chưa kết nối được — đang chạy tạm trên SQLite cục bộ</span>
+              </div>
+              <p className="font-mono text-[11px] text-amber-800">{dbConfig.last_pg_error}</p>
+              {dbConfig.sqlite_path && (
+                <p className="text-[11px] text-amber-700">Tệp SQLite hiện tại: <span className="font-mono">{dbConfig.sqlite_path}</span></p>
+              )}
+            </div>
+          )}
+
+          {dbActionMsg && (
+            <div className={`p-3 rounded-xl text-xs font-semibold border ${dbActionMsg.type === 'err' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+              {dbActionMsg.text}
+            </div>
+          )}
+
+          <form onSubmit={handleSaveDb} className="pt-4 border-t border-slate-200 space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="font-bold text-sm text-slate-900">Cấu hình kết nối PostgreSQL / SQLite (Kết nối lại không cần tắt phần mềm)</h4>
+                <p className="text-xs text-slate-500">Điền đúng thông số máy chủ PostgreSQL để đồng bộ toàn bộ chiến dịch thật, hoặc bật chế độ SQLite độc lập.</p>
+              </div>
+              <label className="inline-flex items-center gap-2 font-semibold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={dbForm.force_sqlite}
+                  onChange={e => setDbForm({ ...dbForm, force_sqlite: e.target.checked })}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                <span>Chỉ dùng SQLite cục bộ</span>
+              </label>
+            </div>
+
+            {!dbForm.force_sqlite && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Host</label>
+                  <input
+                    type="text"
+                    value={dbForm.pg_host}
+                    onChange={e => setDbForm({ ...dbForm, pg_host: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                    placeholder="localhost"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Port</label>
+                  <input
+                    type="number"
+                    value={dbForm.pg_port}
+                    onChange={e => setDbForm({ ...dbForm, pg_port: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                    placeholder="5432"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Database</label>
+                  <input
+                    type="text"
+                    value={dbForm.pg_db}
+                    onChange={e => setDbForm({ ...dbForm, pg_db: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                    placeholder="marketing_ai"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Username</label>
+                  <input
+                    type="text"
+                    value={dbForm.pg_user}
+                    onChange={e => setDbForm({ ...dbForm, pg_user: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                    placeholder="postgres"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 block mb-1">Mật khẩu PostgreSQL</label>
+                  <input
+                    type="password"
+                    value={dbForm.pg_password}
+                    onChange={e => setDbForm({ ...dbForm, pg_password: e.target.value })}
+                    className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg font-mono"
+                    placeholder={dbConfig?.pg_password_set ? '•••••••• (nhập để đổi)' : 'Nhập mật khẩu'}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {!dbForm.force_sqlite && (
+                <button
+                  type="button"
+                  disabled={dbBusy}
+                  onClick={handleTestDb}
+                  className="inline-flex items-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 px-4 py-2 rounded-xl font-bold text-xs border border-slate-200 transition cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${dbBusy ? 'animate-spin' : ''}`} />
+                  <span>Kiểm tra kết nối PostgreSQL</span>
+                </button>
+              )}
+              <button
+                type="submit"
+                disabled={dbBusy}
+                className="inline-flex items-center gap-1.5 bg-[#C43E1F] hover:bg-[#A63318] text-white px-4 py-2 rounded-xl font-bold text-xs shadow-sm transition cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{dbForm.force_sqlite ? 'Chuyển sang SQLite cục bộ' : 'Lưu & Kết nối lại PostgreSQL (Admin)'}</span>
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -616,56 +976,68 @@ export default function AdminPortal({ currentUser, onSwitchUser }) {
             <form onSubmit={handleAddUser} className="space-y-3 text-xs">
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Tên đầy đủ *</label>
-                <input 
-                  type="text" 
+                <input
+                  type="text"
                   required
-                  placeholder="Ví dụ: Hoàng Tuấn Anh" 
+                  placeholder="Ví dụ: Hoàng Tuấn Anh"
                   value={newUser.name}
                   onChange={(e) => setNewUser({ ...newUser, name: e.target.value })}
-                  className="w-full p-2.5 border rounded-xl focus:outline-none focus:border-indigo-500" 
+                  className="w-full p-2.5 border rounded-xl focus:outline-none focus:border-indigo-500"
                 />
               </div>
 
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Tên đăng nhập (Username) *</label>
-                <input 
-                  type="text" 
+                <input
+                  type="text"
                   required
-                  placeholder="Ví dụ: anh.creator" 
+                  placeholder="Ví dụ: anh.creator"
                   value={newUser.username}
                   onChange={(e) => setNewUser({ ...newUser, username: e.target.value })}
-                  className="w-full p-2.5 border rounded-xl focus:outline-none focus:border-indigo-500 font-mono" 
+                  className="w-full p-2.5 border rounded-xl focus:outline-none focus:border-indigo-500 font-mono"
                 />
               </div>
 
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Email</label>
-                <input 
-                  type="email" 
-                  placeholder="anh.creator@aura.ai" 
+                <input
+                  type="email"
+                  placeholder="anh.creator@aura.ai"
                   value={newUser.email}
                   onChange={(e) => setNewUser({ ...newUser, email: e.target.value })}
-                  className="w-full p-2.5 border rounded-xl focus:outline-none focus:border-indigo-500 font-mono" 
+                  className="w-full p-2.5 border rounded-xl focus:outline-none focus:border-indigo-500 font-mono"
+                />
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 block mb-1">Mật khẩu khởi tạo (tối thiểu 6 ký tự) *</label>
+                <input
+                  type="password"
+                  required
+                  minLength={6}
+                  placeholder="Nhập mật khẩu bảo mật (>= 6 ký tự)"
+                  value={newUser.password}
+                  onChange={(e) => setNewUser({ ...newUser, password: e.target.value })}
+                  className="w-full p-2.5 border rounded-xl focus:outline-none focus:border-indigo-500 font-mono"
                 />
               </div>
 
               <div>
                 <label className="font-bold text-slate-700 block mb-1">Vai trò (Role)</label>
-                <select 
+                <select
                   value={newUser.role}
                   onChange={(e) => setNewUser({ ...newUser, role: e.target.value })}
                   className="w-full p-2.5 border rounded-xl font-semibold text-slate-800 focus:outline-none focus:border-indigo-500"
                 >
                   <option value="Content Creator">Content Creator</option>
                   <option value="Marketing Lead">Marketing Lead</option>
-                  <option value="Compliance Auditor">Compliance Auditor</option>
-                  <option value="System Admin">System Admin</option>
+                  <option value="Admin">Admin</option>
                 </select>
               </div>
 
               <div className="flex justify-end gap-2 pt-3 border-t">
                 <button type="button" onClick={() => setShowAddUserModal(false)} className="px-4 py-2 border rounded-xl text-slate-600 font-bold">Hủy</button>
-                <button type="submit" className="px-4 py-2 bg-[#4F46E5] text-white rounded-xl font-bold shadow-md shadow-indigo-500/20">Thêm ngay</button>
+                <button type="submit" className="px-4 py-2 bg-[#C43E1F] text-white rounded-xl font-bold shadow-md shadow-indigo-500/20">Thêm ngay</button>
               </div>
             </form>
           </div>

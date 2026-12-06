@@ -402,31 +402,31 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
   return (
     <div className="space-y-4">
       {/* Top Toolbar: History + Mode Switch */}
-      <div className="bg-white rounded-xl border border-slate-200 p-3 flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+      <div className="swatch-sheet px-4 py-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2 flex-wrap">
           <button
             type="button"
             onClick={() => setViewMode('wizard')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-              viewMode === 'wizard' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            className={`px-3.5 py-1.5 rounded-[8px] text-xs font-bold transition cursor-pointer ${
+              viewMode === 'wizard' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'bg-[#F0F5FF] text-[#334155] border border-[#CFE0FF] hover:bg-[#E0ECFF]'
             }`}
           >
-            📝 Nhập liệu 6 bước
+            Nhập liệu 6 bước
           </button>
           <button
             type="button"
             disabled={!reportData}
             onClick={() => setViewMode('report')}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer disabled:opacity-40 ${
-              viewMode === 'report' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            className={`px-3.5 py-1.5 rounded-[8px] text-xs font-bold transition cursor-pointer disabled:opacity-40 ${
+              viewMode === 'report' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'bg-[#F0F5FF] text-[#334155] border border-[#CFE0FF] hover:bg-[#E0ECFF]'
             }`}
           >
-            📊 Báo cáo 16 mục {activeReportId ? `(#${activeReportId})` : ''}
+            Báo cáo 16 mục {activeReportId ? `(#${activeReportId})` : ''}
           </button>
           <button
             type="button"
             onClick={handleNewBlank}
-            className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs font-semibold text-slate-700 hover:bg-slate-50 inline-flex items-center gap-1 cursor-pointer"
+            className="px-3 py-1.5 rounded-[8px] border border-[#C7D2FE] bg-[#EEF2FF] text-xs font-bold text-[#3730A3] hover:bg-[#E0E7FF] inline-flex items-center gap-1 cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" /> Phân tích mới
           </button>
@@ -434,18 +434,18 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
 
         <div className="flex items-center gap-2 flex-wrap">
           {viewMode === 'wizard' && (
-            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-[11px]">
+            <div className="flex items-center gap-1 bg-[#EBF2FF] p-0.5 rounded-[8px] border border-[#CFE0FF] text-[11px]">
               <button
                 type="button"
                 onClick={() => setMode('basic')}
-                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${mode === 'basic' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'}`}
+                className={`px-2.5 py-1 rounded-[6px] font-bold cursor-pointer transition ${mode === 'basic' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A]'}`}
               >
                 Cơ bản
               </button>
               <button
                 type="button"
                 onClick={() => setMode('advanced')}
-                className={`px-2.5 py-1 rounded-md font-semibold cursor-pointer ${mode === 'advanced' ? 'bg-white text-indigo-700 shadow-2xs' : 'text-slate-600'}`}
+                className={`px-2.5 py-1 rounded-[6px] font-bold cursor-pointer transition ${mode === 'advanced' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A]'}`}
               >
                 Nâng cao
               </button>
@@ -456,9 +456,9 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
             type="button"
             onClick={handleSaveDraft}
             disabled={savingDraft}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-[7px] bg-white border border-[#CFD9D3] hover:bg-[#F5F8F6] hover:border-[#14332B] text-[#14332B] text-xs font-bold cursor-pointer disabled:opacity-50"
           >
-            {savingDraft ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5 text-indigo-600" />}
+            {savingDraft ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5 text-[#0D7A5F]" />}
             Lưu nháp
           </button>
 
@@ -466,7 +466,7 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
             <button
               type="button"
               onClick={() => onSendToCampaignBuilder(activeReportId)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs cursor-pointer"
+              className="swatch-btn-coral inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
             >
               Chuyển sang Campaign Builder <ArrowRight className="w-3.5 h-3.5" />
             </button>
@@ -483,50 +483,57 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
         </div>
       )}
 
-      {/* Saved Reports / Drafts Strip */}
+      {/* Saved Reports / Drafts Strip with right-edge scroll fade */}
       {savedReports.length > 0 && (
-        <div className="bg-slate-50/90 border border-slate-200/80 rounded-xl p-2.5 flex items-center gap-2 overflow-x-auto">
-          <span className="text-[11px] font-bold text-slate-500 shrink-0 px-1">Đã lưu ({savedReports.length}):</span>
-          {savedReports.slice(0, 8).map(r => (
-            <div
-              key={r.id}
-              onClick={() => handleLoadReport(r.id)}
-              className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs cursor-pointer transition ${
-                activeReportId === r.id
-                  ? 'bg-indigo-50 border-indigo-300 text-indigo-800 font-semibold'
-                  : 'bg-white border-slate-200 text-slate-700 hover:border-indigo-200'
-              }`}
-            >
-              <span className={`w-1.5 h-1.5 rounded-full ${r.status === 'completed' ? 'bg-emerald-500' : 'bg-amber-400'}`} />
-              <span className="max-w-[170px] truncate">{r.title}</span>
-              <span className="text-[10px] font-mono text-slate-400">#{r.id}</span>
-              <button
-                type="button"
-                onClick={(e) => handleDeleteSaved(r.id, e)}
-                className="text-slate-400 hover:text-rose-600 ml-0.5"
-                title="Xóa"
+        <div className="relative bg-[#F5F8F6] border border-[#D3DCD7] rounded-[9px] overflow-hidden">
+          <div className="p-2.5 pr-12 flex items-center gap-2 overflow-x-auto">
+            <span className="text-[11px] font-mono font-bold text-[#4D645C] shrink-0 px-1">Đã lưu ({savedReports.length}):</span>
+            {savedReports.slice(0, 8).map(r => (
+              <div
+                key={r.id}
+                onClick={() => handleLoadReport(r.id)}
+                className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] border text-xs cursor-pointer transition ${
+                  activeReportId === r.id
+                    ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] border-[#4361EE] text-white font-semibold shadow-xs'
+                    : 'bg-[#F4F7FF] border-[#D4E0F5] text-[#1E293B] hover:border-[#5B7CFA]'
+                }`}
               >
-                <X className="w-3 h-3" />
-              </button>
-            </div>
-          ))}
+                <span className={`w-1.5 h-1.5 rounded-full ${r.status === 'completed' ? 'bg-[#0D7A5F]' : 'bg-[#D99B26]'}`} />
+                <span className="max-w-[170px] truncate">{r.title}</span>
+                <span className={`text-[10px] font-mono ${activeReportId === r.id ? 'text-[#9EC2B6]' : 'text-[#4D645C]'}`}>#{r.id}</span>
+                <button
+                  type="button"
+                  onClick={(e) => handleDeleteSaved(r.id, e)}
+                  className={`ml-0.5 cursor-pointer ${activeReportId === r.id ? 'text-[#C8DDD5] hover:text-white' : 'text-[#4D645C] hover:text-[#BE123C]'}`}
+                  title="Xóa"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+          <div
+            className="pointer-events-none absolute top-0 right-0 bottom-0 w-12 bg-gradient-to-l from-[#F5F8F6] via-[#F5F8F6]/85 to-transparent"
+            aria-hidden="true"
+          />
         </div>
       )}
 
       {/* ==================== WIZARD VIEW (6 STEPS) ==================== */}
       {viewMode === 'wizard' && (
-        <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+        <div className="swatch-sheet">
+          <div className="h-[4px] swatch-band-spectrum" aria-hidden="true" />
           {/* Stepper Bar */}
-          <div className="bg-slate-50/80 border-b border-slate-200 px-4 py-3 flex items-center gap-1.5 overflow-x-auto">
+          <div className="bg-[#F5F8F6] border-b border-[#D3DCD7] px-4 py-3 flex items-center gap-1.5 overflow-x-auto">
             {STEPS.map(s => (
               <button
                 key={s.id}
                 type="button"
                 onClick={() => setStep(s.id)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold shrink-0 transition cursor-pointer ${
+                className={`px-3 py-1.5 rounded-[7px] text-xs font-bold shrink-0 transition cursor-pointer ${
                   step === s.id
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'bg-white border border-slate-200 text-slate-600 hover:border-indigo-300'
+                    ? 'bg-[#C43E1F] text-white shadow-[0_2px_6px_-1px_rgba(196,62,31,0.3)]'
+                    : 'bg-white border border-[#CFD9D3] text-[#3B5048] hover:border-[#14332B] hover:text-[#12241F]'
                 }`}
               >
                 {s.label}
@@ -584,16 +591,53 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
                 </div>
                 <div className="text-xs">
                   <label className="block font-semibold text-slate-700 mb-1.5">Các kênh social hiện có</label>
-                  <div className="flex flex-wrap gap-1.5">
+                  <div className="flex flex-wrap gap-2">
                     {SOCIAL_CHANNEL_CHOICES.map(ch => {
                       const active = (form.business.social_channels || []).includes(ch);
+                      const channelPalette = {
+                        'Facebook': {
+                          idle: 'bg-gradient-to-b from-[#EFF6FF] to-[#DBEAFE] text-[#1D4ED8] border-[#BFDBFE] hover:from-[#DBEAFE] hover:to-[#BFDBFE]',
+                          active: 'bg-gradient-to-b from-[#3B82F6] to-[#2563EB] text-white border-[#1D4ED8] shadow-[0_3px_10px_rgba(37,99,235,0.28)]',
+                        },
+                        'TikTok': {
+                          idle: 'bg-gradient-to-b from-[#FFF1F2] to-[#FFE4E6] text-[#BE123C] border-[#FECDD3] hover:from-[#FFE4E6] hover:to-[#FECDD3]',
+                          active: 'bg-gradient-to-b from-[#F43F5E] to-[#E11D48] text-white border-[#BE123C] shadow-[0_3px_10px_rgba(225,29,72,0.28)]',
+                        },
+                        'Instagram': {
+                          idle: 'bg-gradient-to-b from-[#FDF4FF] to-[#FAE8FF] text-[#A21CAF] border-[#F5D0FE] hover:from-[#FAE8FF] hover:to-[#F5D0FE]',
+                          active: 'bg-gradient-to-b from-[#D946EF] to-[#C026D3] text-white border-[#A21CAF] shadow-[0_3px_10px_rgba(192,38,211,0.28)]',
+                        },
+                        'YouTube': {
+                          idle: 'bg-gradient-to-b from-[#FEF2F2] to-[#FEE2E2] text-[#B91C1C] border-[#FECACA] hover:from-[#FEE2E2] hover:to-[#FECACA]',
+                          active: 'bg-gradient-to-b from-[#EF4444] to-[#DC2626] text-white border-[#B91C1C] shadow-[0_3px_10px_rgba(220,38,38,0.28)]',
+                        },
+                        'Shopee/TMĐT': {
+                          idle: 'bg-gradient-to-b from-[#FFF7ED] to-[#FFEDD5] text-[#C2410C] border-[#FED7AA] hover:from-[#FFEDD5] hover:to-[#FED7AA]',
+                          active: 'bg-gradient-to-b from-[#F97316] to-[#EA580C] text-white border-[#C2410C] shadow-[0_3px_10px_rgba(234,88,12,0.28)]',
+                        },
+                        'Website': {
+                          idle: 'bg-gradient-to-b from-[#ECFDF5] to-[#D1FAE5] text-[#047857] border-[#A7F3D0] hover:from-[#D1FAE5] hover:to-[#A7F3D0]',
+                          active: 'bg-gradient-to-b from-[#10B981] to-[#059669] text-white border-[#047857] shadow-[0_3px_10px_rgba(5,150,105,0.28)]',
+                        },
+                        'Zalo': {
+                          idle: 'bg-gradient-to-b from-[#F0F9FF] to-[#E0F2FE] text-[#0369A1] border-[#BAE6FD] hover:from-[#E0F2FE] hover:to-[#BAE6FD]',
+                          active: 'bg-gradient-to-b from-[#0EA5E9] to-[#0284C7] text-white border-[#0369A1] shadow-[0_3px_10px_rgba(2,132,199,0.28)]',
+                        },
+                        'LinkedIn': {
+                          idle: 'bg-gradient-to-b from-[#EEF2FF] to-[#E0E7FF] text-[#4338CA] border-[#C7D2FE] hover:from-[#E0E7FF] hover:to-[#C7D2FE]',
+                          active: 'bg-gradient-to-b from-[#6366F1] to-[#4F46E5] text-white border-[#4338CA] shadow-[0_3px_10px_rgba(79,70,229,0.28)]',
+                        },
+                      }[ch] || {
+                        idle: 'bg-gradient-to-b from-[#F5F3FF] to-[#EDE9FE] text-[#5B21B6] border-[#DDD6FE]',
+                        active: 'bg-gradient-to-b from-[#8B5CF6] to-[#7C3AED] text-white border-[#6D28D9]',
+                      };
                       return (
                         <button
                           key={ch}
                           type="button"
                           onClick={() => toggleSocialChannel(ch)}
-                          className={`px-2.5 py-1 rounded-full text-xs font-medium border cursor-pointer transition ${
-                            active ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-200 hover:border-indigo-300'
+                          className={`px-3 py-1.5 rounded-full text-xs font-semibold border cursor-pointer transition-all shadow-[0_2px_0_rgba(148,163,184,0.22)] hover:-translate-y-[1px] ${
+                            active ? channelPalette.active : channelPalette.idle
                           }`}
                         >
                           {active ? '✓ ' : ''}{ch}
@@ -872,7 +916,7 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
                   <label className="block font-semibold text-slate-700">URL bài báo / báo cáo tham khảo do bạn cung cấp</label>
                   <div className="flex gap-2">
                     <input type="url" value={refUrlInput} onChange={e => setRefUrlInput(e.target.value)} placeholder="https://brandsvietnam.com/..." className="flex-1 p-2 border border-slate-200 rounded-lg" />
-                    <button type="button" onClick={addRefUrl} className="px-3 py-1.5 bg-slate-800 text-white rounded-lg font-semibold cursor-pointer">Thêm URL</button>
+                    <button type="button" onClick={addRefUrl} className="px-3 py-1.5 bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white rounded-lg font-semibold cursor-pointer shadow-xs">Thêm URL</button>
                   </div>
                   {(form.market.reference_urls || []).map((u, idx) => (
                     <div key={idx} className="flex items-center justify-between bg-slate-50 px-2.5 py-1 rounded border border-slate-200">
@@ -937,7 +981,7 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
                   <button
                     type="button"
                     onClick={() => setStep(s => Math.min(6, s + 1))}
-                    className="px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white text-xs font-semibold cursor-pointer shadow-xs"
                   >
                     Bước tiếp theo →
                   </button>
@@ -1003,7 +1047,7 @@ function StructuredMarketAnalysisTab({ currentCampaign, currentUser, onSendToCam
                       const ev = EVIDENCE_BADGE[item.evidence_type] || EVIDENCE_BADGE.ai_insight;
                       const cf = CONFIDENCE_BADGE[item.confidence] || CONFIDENCE_BADGE.medium;
                       return (
-                        <div key={idx} className="text-xs text-slate-700 border-l-2 border-slate-200 pl-2.5 space-y-1">
+                        <div key={idx} className="text-xs text-[#273C34] pb-2.5 border-b border-[#E3EAE6] last:border-b-0 last:pb-0 space-y-1">
                           <div className="leading-relaxed">{item.statement}</div>
                           <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
                             <span className={`px-1.5 py-0.5 rounded border font-semibold ${ev.cls}`}>{item.evidence_label || ev.label}</span>
@@ -1205,26 +1249,29 @@ export default function MarketAnalysis({ currentCampaign, currentUser, onSendToC
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 tracking-tight">Phân tích Thị trường & Chiến lược (v3.1)</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Quy trình nhập liệu 6 bước, tra cứu web có lưu URL & thời điểm truy cập, báo cáo 16 mục gắn nhãn nguồn trung thực.
-          </p>
-        </div>
+      <div className="swatch-header-banner">
+        <div className="h-[4px] bg-[#1D644F]" aria-hidden="true" />
+        <div className="px-5 py-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+          <div className="min-w-0">
+            <h1 className="text-[22px] font-extrabold text-[#12241F] tracking-tight leading-tight">Phân tích Thị trường & Chiến lược (v3.1)</h1>
+            <p className="text-xs text-[#4D645C] mt-1">
+              Quy trình nhập liệu 6 bước, tra cứu web có lưu URL & thời điểm truy cập, báo cáo 16 mục gắn nhãn nguồn trung thực.
+            </p>
+          </div>
 
-        <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-xl border border-slate-200/60 self-start sm:self-auto">
-          {TABS.map(tab => (
-            <button
-              key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer select-none ${
-                activeTab === tab.id ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+          <div className="flex flex-wrap sm:flex-nowrap items-center gap-1 bg-[#EBF2FF] p-1 rounded-[10px] border border-[#CFE0FF] self-start xl:self-auto shrink-0">
+            {TABS.map(tab => (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`px-2.5 py-1.5 rounded-[8px] text-[11.5px] font-bold whitespace-nowrap transition cursor-pointer select-none ${
+                  activeTab === tab.id ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A] hover:bg-white/80'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 

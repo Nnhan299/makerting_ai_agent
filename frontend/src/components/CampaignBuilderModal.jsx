@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   listMarketReports,
   getMarketReport,
@@ -172,6 +173,7 @@ export default function CampaignBuilderModal({
   const [planning, setPlanning] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [runningPipeline, setRunningPipeline] = useState(false);
+  const [adStyle, setAdStyle] = useState('auto_mix');
   const [notice, setNotice] = useState(null);
   const [validationErrors, setValidationErrors] = useState([]);
   const BUILDER_LS_KEY = `aura_campaign_builder_autosave_${existingCampaign?.id || 'new'}`;
@@ -250,32 +252,67 @@ export default function CampaignBuilderModal({
     }
   }, [isOpen, existingCampaign?.id, initialMarketReportId]);
 
+  // Khóa cuộn trang nền khi modal đang mở để người dùng luôn thấy cửa sổ Builder ở giữa màn hình
+  useEffect(() => {
+    if (!isOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isOpen]);
+
   const importFromMarketReport = async (repId) => {
     if (!repId) return;
-    const rec = await getMarketReport(repId);
-    if (!rec) return;
-    const personas = rec.report?.sections?.customer_personas?.personas || rec.report?.target_personas || [];
-    const angles = rec.report?.recommended_angles || [];
-    const usp = rec.report?.usp || '';
-    setPayload(prev => ({
-      ...prev,
-      basic: {
-        ...prev.basic,
-        brand_name: prev.basic.brand_name || rec.business_name || '',
-        product_name: prev.basic.product_name || rec.product_name || '',
-        name: prev.basic.name || `Chiến dịch ${rec.product_name || rec.title || ''}`.trim(),
-      },
-      audience: {
-        ...prev.audience,
-        selected_personas: Array.isArray(personas) ? personas : prev.audience.selected_personas,
-      },
-      creative: {
-        ...prev.creative,
-        key_message: prev.creative.key_message || usp,
-        content_pillars: prev.creative.content_pillars.length > 0 ? prev.creative.content_pillars : angles.slice(0, 4),
-      },
-    }));
-    setNotice({ type: 'success', text: `Đã nhập ${personas.length} Customer Persona & USP từ Báo cáo #${repId}.` });
+    try {
+      const rec = await getMarketReport(repId);
+      if (!rec) {
+        setNotice({ type: 'error', text: `Không tải được dữ liệu Báo cáo #${repId}.` });
+        return;
+      }
+      const rawPersonas =
+        rec.report?.sections?.customer_personas?.personas ||
+        rec.report?.target_personas ||
+        rec.input_payload?.audience?.personas ||
+        [];
+      const personas = Array.isArray(rawPersonas) ? rawPersonas : [];
+      const rawAngles = rec.report?.recommended_angles;
+      const angles = Array.isArray(rawAngles)
+        ? rawAngles.filter(a => typeof a === 'string' && a.trim())
+        : [];
+      const rawUsp = rec.report?.usp ?? rec.report?.sections?.usp?.summary ?? rec.input_payload?.product?.usp ?? '';
+      const usp = typeof rawUsp === 'string' ? rawUsp : (rawUsp?.summary || '');
+      const brandName = rec.input_payload?.business?.brand_name || rec.business_name || rec.input_payload?.business?.name || '';
+      const productName = rec.product_name || rec.input_payload?.product?.name || '';
+      const audienceSummary = [
+        rec.input_payload?.audience?.age_range,
+        rec.input_payload?.audience?.income,
+        rec.input_payload?.audience?.pain_points,
+      ].filter(Boolean).join(' • ');
+
+      setPayload(prev => ({
+        ...prev,
+        basic: {
+          ...prev.basic,
+          brand_name: prev.basic.brand_name || brandName,
+          product_name: prev.basic.product_name || productName,
+          name: prev.basic.name || `Chiến dịch ${productName || rec.title || ''}`.trim(),
+        },
+        audience: {
+          ...prev.audience,
+          summary: prev.audience.summary || audienceSummary,
+          selected_personas: personas.length > 0 ? personas : prev.audience.selected_personas,
+        },
+        creative: {
+          ...prev.creative,
+          key_message: prev.creative.key_message || usp,
+          content_pillars: prev.creative.content_pillars.length > 0 ? prev.creative.content_pillars : angles.slice(0, 4),
+        },
+      }));
+      setNotice({ type: 'success', text: `Đã nhập ${personas.length} Customer Persona & USP từ Báo cáo #${repId}.` });
+    } catch {
+      setNotice({ type: 'error', text: `Có lỗi khi đọc dữ liệu từ Báo cáo #${repId}. Bạn vẫn có thể điền thủ công.` });
+    }
   };
 
   if (!isOpen) return null;
@@ -462,7 +499,7 @@ export default function CampaignBuilderModal({
     if (!campaignId) return;
     setRunningPipeline(true);
     setNotice(null);
-    const res = await runCampaignPipeline(campaignId, Number(payload.creative.brand_rule_id || 1), 5);
+    const res = await runCampaignPipeline(campaignId, Number(payload.creative.brand_rule_id || 1), 5, adStyle);
     setRunningPipeline(false);
     if (!res || res.error) {
       setNotice({ type: 'error', text: res?.detail || 'Lỗi khi chạy AI Orchestrator.' });
@@ -475,41 +512,46 @@ export default function CampaignBuilderModal({
     if (onCampaignSaved) await onCampaignSaved(campaignId);
   };
 
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 overflow-y-auto">
-      <div className="bg-white rounded-2xl max-w-5xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden">
+  const modalContent = (
+    <div className="aura-modal-backdrop fixed inset-0 z-[100] bg-[#081814]/65 flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
+      <div className="aura-modal-card bg-white rounded-[14px] max-w-5xl w-full max-h-[92vh] flex flex-col shadow-2xl border border-[#C5D1CB] overflow-hidden my-auto">
+        <div className="h-[4px] swatch-band-spectrum shrink-0" aria-hidden="true" />
         {/* Header */}
-        <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50/80">
+        <div className="px-5 py-4 border-b border-[#D5E1F7] flex items-center justify-between bg-gradient-to-r from-[#DBEAFE] via-[#EDE9FE] to-[#D1FAE5] text-[#0F172A]">
           <div>
-            <div className="flex items-center gap-2">
-              <Layers className="w-4 h-4 text-indigo-600" />
-              <h3 className="font-bold text-sm text-slate-900">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="w-7 h-7 rounded-[8px] bg-gradient-to-br from-[#FF758C] to-[#F95A3A] text-white flex items-center justify-center shrink-0 shadow-xs">
+                <Layers className="w-4 h-4" />
+              </div>
+              <h3 className="font-extrabold text-[15px] text-[#0F172A] tracking-tight">
                 Campaign Builder v3.1 (9 bước) {campaignId ? `— Chiến dịch #${campaignId}` : '— Tạo mới'}
               </h3>
-              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
-                strategyStatus === 'confirmed' ? 'bg-emerald-100 text-emerald-800'
-                  : strategyStatus === 'ai_proposed' ? 'bg-indigo-100 text-indigo-800'
-                  : 'bg-amber-100 text-amber-800'
+              <span className={`px-2 py-0.5 rounded-[5px] text-[10px] font-mono font-bold uppercase ${
+                strategyStatus === 'confirmed' ? 'bg-[#10B981] text-white'
+                  : strategyStatus === 'ai_proposed' ? 'bg-[#DBEAFE] text-[#1D4ED8] border border-[#93C5FD]'
+                  : 'bg-[#FEF3C7] text-[#B45309] border border-[#FCD34D]'
               }`}>
                 {strategyStatus}
               </span>
             </div>
-            <p className="text-[11px] text-slate-500">Lưu nháp bất cứ lúc nào • Kiểm tra tổng ngân sách = 100% • Kế hoạch AI cần xác nhận trước khi sinh bài</p>
+            <p className="text-[11px] text-[#475569] mt-1">Lưu nháp bất cứ lúc nào • Kiểm tra tổng ngân sách = 100% • Kế hoạch AI cần xác nhận trước khi sinh bài</p>
           </div>
-          <button type="button" onClick={onClose} className="p-1.5 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer">
+          <button type="button" onClick={onClose} className="p-1.5 text-[#475569] hover:text-[#0F172A] hover:bg-white/60 rounded-[7px] cursor-pointer transition">
             <X className="w-5 h-5" />
           </button>
         </div>
 
         {/* 9-Step Horizontal Navigation */}
-        <div className="px-4 py-2.5 bg-white border-b border-slate-200 flex items-center gap-1 overflow-x-auto">
+        <div className="px-4 py-2.5 bg-[#F5F8F6] border-b border-[#D3DCD7] flex items-center gap-1.5 overflow-x-auto shrink-0">
           {BUILDER_STEPS.map(s => (
             <button
               key={s.id}
               type="button"
               onClick={() => setStep(s.id)}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold shrink-0 cursor-pointer transition ${
-                step === s.id ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              className={`px-2.5 py-1.5 rounded-[7px] text-[11px] font-bold shrink-0 cursor-pointer transition ${
+                step === s.id
+                  ? 'bg-[#C43E1F] text-white shadow-[0_2px_6px_-1px_rgba(196,62,31,0.3)]'
+                  : 'bg-white border border-[#CFD9D3] text-[#3B5048] hover:border-[#14332B] hover:text-[#12241F]'
               }`}
             >
               {s.label}
@@ -849,7 +891,7 @@ export default function CampaignBuilderModal({
                       updateNested('creative', 'content_pillars', [...(payload.creative.content_pillars || []), pillarInput.trim()]);
                       setPillarInput('');
                     }}
-                    className="px-3 bg-slate-800 text-white rounded-lg font-semibold cursor-pointer"
+                    className="px-3 bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white rounded-lg font-semibold cursor-pointer shadow-xs"
                   >
                     Thêm
                   </button>
@@ -958,15 +1000,30 @@ export default function CampaignBuilderModal({
                   </button>
                 )}
                 {strategyStatus === 'confirmed' && (
-                  <button
-                    type="button"
-                    onClick={handleRunOrchestrator}
-                    disabled={runningPipeline}
-                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold shadow-xs cursor-pointer disabled:opacity-50"
-                  >
-                    {runningPipeline ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
-                    {runningPipeline ? 'Đang chạy Orchestrator (Agent 02 ↔ 03)...' : 'Chạy Orchestrator tạo bài theo kế hoạch'}
-                  </button>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={adStyle}
+                      onChange={e => setAdStyle(e.target.value)}
+                      className="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:border-indigo-500"
+                      title="Chọn phong cách viết bài quảng cáo MXH"
+                    >
+                      <option value="auto_mix">Style: Đa dạng (Branding + Review + Trend)</option>
+                      <option value="branding">Style: Branding tối giản (Katinat/Cocoon)</option>
+                      <option value="seeding_review">Style: Review / Seeding người thật</option>
+                      <option value="trend_pov">Style: POV / Bắt trend hài hước</option>
+                      <option value="hard_sell">Style: Ads chốt đơn trực diện</option>
+                      <option value="minigame">Style: Minigame / Kéo tương tác</option>
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleRunOrchestrator}
+                      disabled={runningPipeline}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white font-bold shadow-[0_3px_10px_rgba(67,97,238,0.28)] cursor-pointer disabled:opacity-50"
+                    >
+                      {runningPipeline ? <Loader2 className="w-4 h-4 animate-spin" /> : <Rocket className="w-4 h-4" />}
+                      {runningPipeline ? 'Đang chạy Orchestrator (Agent 02 ↔ 03)...' : 'Chạy Orchestrator tạo bài theo kế hoạch'}
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -974,7 +1031,10 @@ export default function CampaignBuilderModal({
               {aiPlan && (
                 <div className="space-y-3 border border-indigo-200 rounded-2xl p-4 bg-indigo-50/30">
                   <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 font-medium">
-                    ⚠️ <strong>Nhãn ƯỚC TÍNH:</strong> {aiPlan.disclaimer}
+                    <span className="inline-flex items-center gap-1.5">
+                      <AlertTriangle className="w-3.5 h-3.5 text-[#B45309] shrink-0" />
+                      <span><strong>Nhãn ƯỚC TÍNH:</strong> {aiPlan.disclaimer}</span>
+                    </span>
                   </div>
 
                   {/* Feasibility */}
@@ -1007,19 +1067,19 @@ export default function CampaignBuilderModal({
                     <div className="bg-white rounded-xl border border-slate-200 p-3 space-y-2">
                       <div className="font-bold text-slate-900">Giai đoạn triển khai</div>
                       {(aiPlan.phases || []).map((ph, i) => (
-                        <div key={i} className="border-l-2 border-indigo-400 pl-2">
-                          <div className="font-bold text-slate-800">{ph.phase} ({ph.days} ngày)</div>
-                          <div className="text-slate-600">{ph.focus}</div>
-                          <div className="text-[11px] text-indigo-700">Lý do: {ph.reason}</div>
+                        <div key={i} className="p-2.5 rounded-[7px] bg-[#F5F8F6] border border-[#DCE4DF] space-y-0.5">
+                          <div className="font-bold text-[#12241F]">{ph.phase} ({ph.days} ngày)</div>
+                          <div className="text-[#3B5048]">{ph.focus}</div>
+                          <div className="text-[11px] text-[#14332B] font-medium">Lý do: {ph.reason}</div>
                         </div>
                       ))}
                     </div>
                     <div className="bg-white rounded-xl border border-slate-200 p-3 space-y-2">
                       <div className="font-bold text-slate-900">Content Pillars đề xuất</div>
                       {(aiPlan.content_pillars || []).map((cp, i) => (
-                        <div key={i} className="border-l-2 border-emerald-400 pl-2">
-                          <div className="font-bold text-slate-800">{cp.pillar}</div>
-                          <div className="text-[11px] text-slate-500">Lý do: {cp.reason}</div>
+                        <div key={i} className="p-2.5 rounded-[7px] bg-[#EAF5F0]/60 border border-[#C6E3D7] space-y-0.5">
+                          <div className="font-bold text-[#12241F]">{cp.pillar}</div>
+                          <div className="text-[11px] text-[#3B5048]">Lý do: {cp.reason}</div>
                         </div>
                       ))}
                     </div>
@@ -1035,7 +1095,10 @@ export default function CampaignBuilderModal({
                         <div key={i} className="text-rose-700">• [{v.article_code || 'RULE'}] {v.offending_text} — Gợi ý: {v.suggested_fix}</div>
                       ))}
                       {(aiPlan.compliance_review.legal_references || []).slice(0, 2).map((lr, i) => (
-                        <div key={i} className="text-[11px] text-slate-600">⚖️ Tham chiếu: <strong>{lr.article_code}</strong> — {lr.title}</div>
+                        <div key={i} className="text-[11px] text-[#3B5048] flex items-start gap-1.5">
+                          <ShieldCheck className="w-3.5 h-3.5 text-[#0D7A5F] shrink-0 mt-0.5" />
+                          <span>Tham chiếu: <strong>{lr.article_code}</strong> — {lr.title}</span>
+                        </div>
                       ))}
                     </div>
                   )}
@@ -1071,7 +1134,7 @@ export default function CampaignBuilderModal({
               <button
                 type="button"
                 onClick={() => setStep(s => Math.min(9, s + 1))}
-                className="px-4 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                className="px-4 py-1.5 rounded-lg bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white text-xs font-semibold cursor-pointer shadow-xs"
               >
                 Tiếp theo ({step + 1}/9) →
               </button>
@@ -1091,4 +1154,6 @@ export default function CampaignBuilderModal({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

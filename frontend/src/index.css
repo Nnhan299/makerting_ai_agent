@@ -2,42 +2,485 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ============================================================
+   AuraAI Swatch Spec Design Tokens
+   ============================================================ */
+:root {
+  --aura-forest: #14332B;
+  --aura-forest-deep: #0E251F;
+  --aura-forest-soft: #1B4339;
+  --aura-forest-border: #244F44;
+  --aura-forest-ink: #E5EFEA;
+  --aura-forest-muted: #93B8AC;
+
+  --aura-ground: #EFF4FF;
+  --aura-strip: #F6F8FF;
+  --aura-well: #F0F5FF;
+  --aura-sheet: #FAFCFF;
+  --aura-rule: #D6E0F2;
+  --aura-rule-soft: #E5ECFA;
+
+  --aura-ink: #12241F;
+  --aura-ink-2: #2C413A;
+  --aura-ink-muted: #4A6058;
+  --aura-ink-faint: #4D645C;
+
+  --aura-coral: #C43E1F;
+  --aura-coral-hover: #A63318;
+  --aura-coral-swatch: #D94826;
+  --aura-coral-soft: #FCECE7;
+  --aura-coral-border: #F2C0B2;
+
+  --aura-emerald: #0D7A5F;
+  --aura-emerald-soft: #EAF5F0;
+  --aura-emerald-border: #B9DFD0;
+
+  --aura-ochre: #B45309;
+  --aura-ochre-soft: #FEF5E6;
+  --aura-ochre-border: #F2D09B;
+
+  --aura-cobalt: #1D4ED8;
+  --aura-cobalt-soft: #EDF2FE;
+  --aura-cobalt-border: #C4D4FA;
+
+  --aura-crimson: #BE123C;
+  --aura-crimson-soft: #FDF0F3;
+  --aura-crimson-border: #F5C2CE;
+
+  --aura-gold: #D99B26;
+
+  --font-sans: 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+  --shadow-sheet: 0 2px 4px rgba(15, 36, 30, 0.04), 0 8px 20px -6px rgba(15, 36, 30, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --shadow-sheet-lift: 0 6px 14px -3px rgba(15, 36, 30, 0.08), 0 16px 32px -10px rgba(15, 36, 30, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --shadow-popover: 0 14px 36px -6px rgba(14, 37, 31, 0.16), 0 4px 12px -4px rgba(14, 37, 31, 0.08);
+}
+
 @layer base {
+  html {
+    background-color: var(--aura-ground);
+    color: var(--aura-ink);
+  }
+
   body {
-    font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    caret-color: #4F46E5;
+    font-family: var(--font-sans);
+    background-color: #EEF4FF;
+    background-image: url('/bg-pastel.png');
+    background-size: cover;
+    background-position: center;
+    background-attachment: fixed;
+    color: var(--aura-ink);
+    caret-color: var(--aura-coral);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  h1, h2, h3, h4 {
+    text-wrap: balance;
+    letter-spacing: -0.02em;
+  }
+
+  a {
+    text-underline-offset: 3px;
   }
 
   ::selection {
-    background-color: #E0E7FF;
-    color: #3730A3;
+    background-color: #FCE3DC;
+    color: #7D2310;
   }
 
   *:focus-visible {
-    outline: 2px solid #6366F1;
+    outline: 2px solid var(--aura-coral);
     outline-offset: 2px;
   }
 
-  .font-mono, td, [data-tabular] {
+  input::placeholder,
+  textarea::placeholder {
+    color: #4D645C;
+    opacity: 1;
+  }
+
+  .font-mono,
+  td,
+  th,
+  [data-tabular] {
     font-variant-numeric: tabular-nums;
   }
 }
 
-/* Custom scrollbars themed to design palette */
+/* ============================================================
+   Themed Scrollbars (Daylight & Botanical Forest Rail)
+   ============================================================ */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #CBD5E1;
+  background: #BAC7C0;
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #94A3B8;
+  background: #8FA399;
 }
 
+.aura-rail-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.aura-rail-scroll::-webkit-scrollbar-thumb {
+  background: rgba(147, 184, 172, 0.28);
+  border-radius: 9999px;
+}
+.aura-rail-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(147, 184, 172, 0.48);
+}
+
+/* ============================================================
+   Swatch Spec Reusable Component Primitives
+   ============================================================ */
+@layer components {
+  .swatch-sheet {
+    background: linear-gradient(180deg, #FDFEFF 0%, #F4F8FF 100%);
+    border: 1px solid var(--aura-rule);
+    border-radius: 12px;
+    box-shadow: var(--shadow-sheet);
+    overflow: hidden;
+    position: relative;
+  }
+
+  .swatch-sheet-hover {
+    transition: border-color 160ms ease, box-shadow 180ms ease, transform 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .swatch-sheet-hover:hover {
+    border-color: #B4C6BE;
+    box-shadow: var(--shadow-sheet-lift);
+    transform: translateY(-2px);
+  }
+
+  .swatch-band {
+    height: 4px;
+    width: 100%;
+    flex-shrink: 0;
+  }
+
+  .swatch-band-forest {
+    background-color: var(--aura-forest);
+  }
+
+  .swatch-band-coral {
+    background-color: var(--aura-coral-swatch);
+  }
+
+  .swatch-band-emerald {
+    background-color: var(--aura-emerald);
+  }
+
+  .swatch-band-ochre {
+    background-color: var(--aura-ochre);
+  }
+
+  .swatch-band-cobalt {
+    background-color: var(--aura-cobalt);
+  }
+
+  .swatch-band-spectrum {
+    background: linear-gradient(
+      90deg,
+      #14332B 0%,
+      #14332B 38%,
+      #0D7A5F 38%,
+      #0D7A5F 64%,
+      #D94826 64%,
+      #D94826 84%,
+      #D99B26 84%,
+      #D99B26 100%
+    );
+  }
+
+  .swatch-well {
+    background-color: var(--aura-well);
+    border: 1px solid var(--aura-rule-soft);
+    border-radius: 9px;
+    box-shadow: inset 0 1px 2px rgba(15, 36, 30, 0.04);
+  }
+
+  .swatch-code,
+  .swatch-code-forest,
+  .swatch-code-coral,
+  .swatch-code-emerald,
+  .swatch-code-ochre {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    line-height: 1.25;
+    padding: 3px 8px;
+    border-radius: 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    border: 1px solid #CFD9D3;
+    background-color: #EBF0ED;
+    color: #273C34;
+  }
+
+  .swatch-code-forest {
+    background-color: #E0E7FF;
+    color: #312E81;
+    border-color: #C7D2FE;
+  }
+
+  .swatch-code-coral {
+    background-color: var(--aura-coral-soft);
+    color: #9C2E14;
+    border-color: var(--aura-coral-border);
+  }
+
+  .swatch-code-emerald {
+    background-color: var(--aura-emerald-soft);
+    color: #095C47;
+    border-color: var(--aura-emerald-border);
+  }
+
+  .swatch-code-ochre {
+    background-color: var(--aura-ochre-soft);
+    color: #8A3F06;
+    border-color: var(--aura-ochre-border);
+  }
+
+  .swatch-btn-coral {
+    background: linear-gradient(180deg, #EB5A36 0%, #C9401F 100%);
+    color: #FFFFFF;
+    border: 1px solid #B83718;
+    border-radius: 9px;
+    font-weight: 700;
+    box-shadow: 0 4px 10px -2px rgba(201, 64, 31, 0.36), 0 2px 3px rgba(18, 36, 31, 0.1), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+    transition: background 140ms ease, transform 120ms ease, box-shadow 140ms ease;
+  }
+  .swatch-btn-coral:hover:not(:disabled) {
+    background: linear-gradient(180deg, #F26542 0%, #D44724 100%);
+    box-shadow: 0 6px 14px -2px rgba(201, 64, 31, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.38);
+    transform: translateY(-1px);
+  }
+  .swatch-btn-coral:active:not(:disabled) {
+    transform: translateY(1px);
+    box-shadow: 0 2px 4px -1px rgba(201, 64, 31, 0.3);
+  }
+
+  .swatch-btn-forest {
+    background: linear-gradient(180deg, #34D399 0%, #10B981 100%);
+    color: #FFFFFF;
+    border: 1px solid #059669;
+    border-radius: 9px;
+    font-weight: 700;
+    box-shadow: 0 4px 10px -2px rgba(16, 185, 129, 0.34), 0 2px 3px rgba(15, 36, 30, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.38);
+    transition: background 140ms ease, transform 120ms ease, box-shadow 140ms ease;
+  }
+  .swatch-btn-forest:hover:not(:disabled) {
+    background: linear-gradient(180deg, #4ADE80 0%, #10B981 100%);
+    box-shadow: 0 6px 14px -2px rgba(16, 185, 129, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.44);
+    transform: translateY(-1px);
+  }
+  .swatch-btn-forest:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  .swatch-kpi-value {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    line-height: 1;
+  }
+
+  .swatch-header-banner {
+    background: linear-gradient(135deg, #FDFEFF 0%, #F3F6FF 55%, #F2FBF7 100%);
+    border: 1px solid var(--aura-rule);
+    border-radius: 12px;
+    box-shadow: var(--shadow-sheet);
+    overflow: hidden;
+  }
+
+  .swatch-divider-dashed {
+    border-top: 1px dashed #C7D2CC;
+  }
+}
+
+/* Harmonize legacy inline rounded-xl/2xl workspace white panels inside main stage */
+.aura-workspace-stage {
+  background-image: radial-gradient(rgba(20, 51, 43, 0.045) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Subtle micro-elevation polish for top-level data cards inside pages */
+.aura-workspace-stage .bg-white.border.border-slate-200,
+.aura-workspace-stage .bg-white.border.border-slate-200\/80,
+.aura-workspace-stage .bg-white.border.border-slate-200\/90 {
+  box-shadow: var(--shadow-sheet);
+}
+
+/* Crisp focus treatment for native inputs, textareas, and selects */
+.aura-workspace-stage input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+.aura-workspace-stage textarea,
+.aura-workspace-stage select {
+  transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.aura-workspace-stage input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']):focus,
+.aura-workspace-stage textarea:focus,
+.aura-workspace-stage select:focus {
+  border-color: var(--aura-forest) !important;
+  box-shadow: 0 0 0 3px rgba(20, 51, 43, 0.1) !important;
+  outline: none;
+}
+
+/* ============================================================
+   AuraAI Motion System — Crisp Exponential Ease-Out Transitions
+   ============================================================ */
+@keyframes auraAppEnter {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes auraTabSlideRight {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes auraTabSlideLeft {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes auraSwatchReveal {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+
+@keyframes auraModalBackdropIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes auraModalCardIn {
+  from {
+    opacity: 0;
+    transform: scale(0.972) translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes auraPopIn {
+  from {
+    opacity: 0;
+    transform: scale(0.96) translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+#root {
+  transition: opacity 170ms cubic-bezier(0.4, 0, 1, 1),
+              transform 170ms cubic-bezier(0.4, 0, 1, 1),
+              filter 170ms cubic-bezier(0.4, 0, 1, 1);
+  transform-origin: center center;
+}
+
+#root.aura-app-exiting {
+  opacity: 0;
+  transform: scale(0.976) translateY(6px);
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+#root.aura-app-minimizing {
+  opacity: 0.15;
+  transform: translateY(12px) scale(0.986);
+  pointer-events: none;
+}
+
+.aura-app-enter {
+  animation: auraAppEnter 260ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.aura-tab-enter-right {
+  animation: auraTabSlideRight 220ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.aura-tab-enter-left {
+  animation: auraTabSlideLeft 220ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.aura-swatch-wipe {
+  animation: auraSwatchReveal 380ms cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.aura-modal-backdrop {
+  animation: auraModalBackdropIn 180ms ease-out both;
+  margin-top: 0 !important;
+}
+
+/* Chặn Tailwind space-y-* tự chèn margin-top vào các modal fixed inset-0 */
+.fixed.inset-0 {
+  margin-top: 0 !important;
+}
+
+.aura-modal-card {
+  animation: auraModalCardIn 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.aura-pop-in {
+  animation: auraPopIn 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: top right;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aura-app-enter,
+  .aura-tab-enter-right,
+  .aura-tab-enter-left,
+  .aura-swatch-wipe,
+  .aura-modal-backdrop,
+  .aura-modal-card,
+  .aura-pop-in {
+    animation: none !important;
+  }
+  .swatch-sheet-hover:hover {
+    transform: none !important;
+  }
+  #root {
+    transition: none !important;
+  }
+}

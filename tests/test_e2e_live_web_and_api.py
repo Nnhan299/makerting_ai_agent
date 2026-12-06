@@ -177,7 +177,14 @@ class TestLiveAPI:
         posts = requests.get(f"{API_BASE}/posts", timeout=5).json()
         post_id = posts[0]["id"]
 
-        r_pub = requests.post(f"{API_BASE}/posts/{post_id}/publish-now", timeout=15)
+        auth_headers = {}
+        for uname, pwd in (("nhan", "nhan1903"), ("admin", "admin123")):
+            r_login = requests.post(f"{API_BASE}/auth/login", json={"username": uname, "password": pwd}, timeout=5)
+            if r_login.status_code == 200 and r_login.json().get("access_token"):
+                auth_headers = {"Authorization": f"Bearer {r_login.json()['access_token']}"}
+                break
+
+        r_pub = requests.post(f"{API_BASE}/posts/{post_id}/publish-now", headers=auth_headers, timeout=15)
         assert r_pub.status_code == 200, r_pub.text
         pub_data = r_pub.json()
         assert pub_data.get("success") is True or pub_data.get("status") in ("published", "Published", "simulated")
@@ -261,7 +268,7 @@ class TestLiveWebUI:
         expect(page.get_by_text("Đăng nhập AuraAI")).to_be_visible(timeout=8000)
 
         # Điền thông tin tài khoản và bấm Đăng nhập
-        page.get_by_placeholder("admin hoặc nhan").fill("nhan")
+        page.get_by_placeholder("Nhập tên đăng nhập").fill("nhan")
         page.locator("input[type='password']").fill("nhan1903")
         page.locator("#submitBtn").click()
 

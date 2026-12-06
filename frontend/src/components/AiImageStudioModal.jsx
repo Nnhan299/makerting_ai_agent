@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Sparkles,
   Upload,
@@ -27,7 +28,9 @@ import {
   getImageStyles,
   getImageProviderStatus,
   getMediaAssets,
-  getImageJobs
+  getImageJobs,
+  waitForBackgroundJob,
+  cancelBackgroundJob,
 } from '../api';
 
 const DRAFT_STORAGE_KEY = 'aura_image_studio_draft_v31';
@@ -62,7 +65,7 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
 
   // Cơ bản
   const [industry, setIndustry] = useState('cosmetics');
-  const [brandName, setBrandName] = useState((campaign && campaign.name) || 'PureGlow');
+  const [brandName, setBrandName] = useState('');
   const [productName, setProductName] = useState((campaign && campaign.product_name) || (post && post.title) || '');
   const [productDesc, setProductDesc] = useState('');
   const [usp, setUsp] = useState('');
@@ -104,8 +107,10 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
   const [negPromptText, setNegPromptText] = useState('');
   const [isGeneratingPrompt, setIsGeneratingPrompt] = useState(false);
 
-  // Kết quả sinh biến thể (Bước 3)
+  // Kết quả sinh biến thể (Bước 3) + Async Job Polling
   const [isGeneratingImages, setIsGeneratingImages] = useState(false);
+  const [activeJobKey, setActiveJobKey] = useState(null);
+  const [jobProgress, setJobProgress] = useState(null);
   const [variantsResult, setVariantsResult] = useState([]);
   const [selectedVariantUrl, setSelectedVariantUrl] = useState(null);
   const [requiresPackagingCheck, setRequiresPackagingCheck] = useState(false);
@@ -154,7 +159,7 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
         if (d.variantsCount) setVariantsCount(d.variantsCount);
       } else if (campaign || post) {
         setProductName((campaign && campaign.product_name) || (post && post.title) || 'Sản phẩm thương mại');
-        setBrandName((campaign && campaign.name) || '');
+        setBrandName('');
       }
     } catch {
       // ignore draft parse errors
@@ -223,6 +228,15 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
     return Number((unit * variantsCount).toFixed(3));
   }, [creativeMode, providerChoice, variantsCount, providerStatus?.recommended_active_provider]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
   const handleIndustryChange = (newInd) => {
@@ -244,6 +258,7 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
 
   const handleClearDraft = () => {
     localStorage.removeItem(DRAFT_STORAGE_KEY);
+    setBrandName('');
     setProductDesc('');
     setUsp('');
     setKeyMessage('');
@@ -394,9 +409,21 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
       provider: effectiveProvider,
       allow_local_fallback: allowLocalFallback,
       ai_disclosure_label: aiDisclosureLabel,
+      async_mode: true,
     };
 
-    const res = await generateImageVariants(payload);
+    setJobProgress({ pct: 10, stage: 'Đang đưa tác vụ sinh ảnh vào hàng đợi nền...' });
+    let res = await generateImageVariants(payload);
+    if (res && res.async_mode && res.job_key) {
+      setActiveJobKey(res.job_key);
+      res = await waitForBackgroundJob(
+        res.job_key,
+        (st) => setJobProgress({ pct: st.progress_pct || 15, stage: st.stage_message || 'Đang sinh ảnh...' }),
+        { intervalMs: 700, timeoutMs: 180000 }
+      );
+      setActiveJobKey(null);
+    }
+    setJobProgress(null);
     setIsGeneratingImages(false);
 
     if (res && res.success && Array.isArray(res.variants) && res.variants.length > 0) {
@@ -438,84 +465,102 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
     onClose();
   };
 
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
-      <div className="bg-slate-900 border border-slate-700/80 rounded-2xl w-full max-w-5xl max-h-[93vh] flex flex-col shadow-2xl overflow-hidden">
+  const isCloudFreeEstimate =
+    estimatedCostUsd === 0 &&
+    creativeMode !== 'graphic_poster' &&
+    providerChoice !== 'studio_composite_local' &&
+    providerChoice !== 'graphic' &&
+    (providerChoice === 'cloudflare_flux' || providerStatus?.recommended_active_provider === 'cloudflare_flux');
+
+  const modalContent = (
+    <div className="aura-modal-backdrop fixed inset-0 z-[100] bg-[#081814]/65 flex items-center justify-center p-3 sm:p-5">
+      <div className="aura-modal-card bg-white border border-[#C5D1CB] rounded-[14px] w-full max-w-5xl max-h-[90vh] flex flex-col shadow-[0_24px_64px_rgba(8,24,20,0.34)] overflow-hidden text-[#12241F]">
+        <div className="h-[4px] swatch-band-spectrum shrink-0" aria-hidden="true" />
 
         {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95">
+        <div className="px-6 py-4 border-b border-[#D5E1F7] flex items-center justify-between bg-gradient-to-r from-[#DBEAFE] via-[#EDE9FE] to-[#D1FAE5] text-[#0F172A] shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center shadow-lg shadow-indigo-500/20">
-              <Sparkles className="w-5 h-5 text-white" />
+            <div className="w-9 h-9 rounded-[10px] bg-gradient-to-br from-[#FF758C] to-[#F95A3A] flex items-center justify-center shadow-[0_4px_12px_rgba(249,90,58,0.28)] shrink-0">
+              <Sparkles className="w-4 h-4 text-white" />
             </div>
             <div>
-              <h2 className="text-base sm:text-lg font-bold text-white flex items-center gap-2">
-                AuraAI Image Studio <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">v3.1</span>
+              <h2 className="text-[16px] font-extrabold text-[#0F172A] tracking-tight">
+                AuraAI Image Studio
               </h2>
-              <p className="text-xs text-slate-400">Nền tảng đa ngành • Composite bảo toàn 100% bao bì sản phẩm thật • Brand Auditor tích hợp</p>
+              <p className="text-xs text-[#475569]">
+                Composite bảo toàn 100% bao bì sản phẩm thật • Tích hợp kiểm duyệt Brand Auditor
+              </p>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
             <button
+              type="button"
               onClick={handleClearDraft}
               title="Xóa bản nháp đã lưu tự động"
-              className="px-2.5 py-1.5 text-[11px] text-slate-400 hover:text-slate-200 rounded-lg hover:bg-slate-800 flex items-center gap-1 transition"
+              className="px-2.5 py-1.5 text-xs font-semibold text-[#C8DDD5] hover:text-white rounded-[7px] hover:bg-white/10 flex items-center gap-1.5 transition cursor-pointer"
             >
               <Trash2 className="w-3.5 h-3.5" /> Xóa nháp
             </button>
-            <button onClick={onClose} className="p-2 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition">
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Đóng Image Studio"
+              className="p-2 text-[#9EC2B6] hover:text-white rounded-[7px] hover:bg-white/10 transition cursor-pointer"
+            >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Provider Status Banner (Trung thực theo Quy tắc A3.6 & A3.7) */}
+        {/* Provider Status Strip */}
         {providerStatus && (
-          <div className="px-6 py-2 bg-slate-950/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <div className="flex flex-wrap items-center gap-2">
-              <Cpu className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+          <div className="px-6 py-2 bg-[#F5F8F6] border-b border-[#D3DCD7] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Cpu className="w-3.5 h-3.5 text-[#14332B] shrink-0" />
               {providerStatus.providers.slice(0, 3).map(p => (
                 <span
                   key={p.provider}
                   title={p.note}
-                  className={`px-2 py-0.5 rounded-md border font-mono ${
-                    p.configured
-                      ? 'bg-emerald-950/60 border-emerald-700/60 text-emerald-300'
-                      : 'bg-amber-950/50 border-amber-700/50 text-amber-300'
-                  }`}
+                  className={`px-2 py-0.5 rounded-[5px] border font-mono text-[10px] font-bold ${p.configured
+                    ? 'bg-[#EAF5F0] border-[#B9DFD0] text-[#095C47]'
+                    : 'bg-[#EBF0ED] border-[#CFD9D3] text-[#546A61]'
+                    }`}
                 >
-                  {p.provider}: {p.configured ? `Sẵn sàng (${p.cost_per_image_usd === 0 ? 'Free' : p.model})` : `Thiếu ${p.env_var}`}
+                  {p.provider}: {p.configured ? (p.cost_per_image_usd === 0 ? 'Sẵn sàng (Free)' : `Sẵn sàng (${p.model})`) : `Chưa cấu hình`}
                 </span>
               ))}
-              <span className="text-slate-400">
-                Hạn mức hôm nay: <strong className="text-slate-200">{providerStatus.today_jobs_used || 0}/{providerStatus.max_daily_jobs}</strong>
-              </span>
             </div>
-            <div className="flex items-center gap-1.5 text-slate-300 font-mono">
-              <DollarSign className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Ước tính: <strong>{estimatedCostUsd > 0 ? `$${estimatedCostUsd}` : '$0 (Cục bộ)'}</strong> ({variantsCount} ảnh)</span>
+            <div className="flex items-center gap-3 font-mono text-[11px] text-[#3B5048]">
+              <span>
+                Hạn mức: <strong className="text-[#12241F]">{providerStatus.today_jobs_used || 0}/{providerStatus.max_daily_jobs}</strong>
+              </span>
+              <span className="text-[#B8C5BE]">|</span>
+              <span className="inline-flex items-center gap-1 text-[#0D7A5F] font-bold">
+                <DollarSign className="w-3 h-3" />
+                {estimatedCostUsd > 0 ? `${estimatedCostUsd}` : (isCloudFreeEstimate ? '0 (Miễn phí)' : '0 (Cục bộ)')} · {variantsCount} ảnh
+              </span>
             </div>
           </div>
         )}
 
         {/* Step Navigation Bar */}
-        <div className="px-6 py-2.5 bg-slate-950/50 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="px-6 py-2.5 bg-white border-b border-[#D3DCD7] flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
               { id: 1, label: '1. Thiết lập & Nguồn ảnh' },
-              { id: 2, label: '2. AI Viết Prompt & Tóm tắt' },
+              { id: 2, label: '2. Prompt & Tóm tắt' },
               { id: 3, label: `3. Biến thể (${variantsResult.length})`, disabled: variantsResult.length === 0 },
-              { id: 4, label: 'Lịch sử & Prompt', icon: History }
+              { id: 4, label: 'Lịch sử', icon: History }
             ].map(tab => (
               <button
                 key={tab.id}
+                type="button"
                 onClick={() => setActiveStep(tab.id)}
                 disabled={tab.disabled}
-                className={`px-3 py-1.5 rounded-lg flex items-center gap-1.5 font-medium transition ${
-                  activeStep === tab.id
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/70 disabled:opacity-40'
-                }`}
+                className={`px-3 py-1.5 rounded-[7px] flex items-center gap-1.5 font-bold transition cursor-pointer ${activeStep === tab.id
+                  ? 'bg-[#C43E1F] text-white shadow-[0_2px_6px_-1px_rgba(196,62,31,0.3)]'
+                  : 'bg-[#F5F8F6] border border-[#D3DCD7] text-[#3B5048] hover:border-[#14332B] hover:text-[#12241F] disabled:opacity-40 disabled:cursor-not-allowed'
+                  }`}
               >
                 {tab.icon && <tab.icon className="w-3.5 h-3.5" />}
                 {tab.label}
@@ -524,101 +569,97 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
           </div>
 
           {activeStep === 1 && (
-            <div className="flex items-center gap-2">
-              <span className="text-slate-400">Hiển thị:</span>
-              <button
-                onClick={() => setIsAdvanced(!isAdvanced)}
-                className={`px-2.5 py-1 rounded-md text-xs font-semibold flex items-center gap-1 border transition ${
-                  isAdvanced
-                    ? 'bg-purple-600/20 text-purple-300 border-purple-500/40'
-                    : 'bg-slate-800 text-slate-300 border-slate-700'
+            <button
+              type="button"
+              onClick={() => setIsAdvanced(!isAdvanced)}
+              className={`px-3 py-1.5 rounded-[7px] text-xs font-bold flex items-center gap-1.5 border transition cursor-pointer ${isAdvanced
+                ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white border-[#4361EE] shadow-xs'
+                : 'bg-[#F4F7FF] text-[#334155] border-[#CFDDF5] hover:bg-[#EAF1FF]'
                 }`}
-              >
-                <Sliders className="w-3.5 h-3.5" />
-                {isAdvanced ? 'Chế độ Nâng cao' : 'Chế độ Cơ bản'}
-              </button>
-            </div>
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              {isAdvanced ? 'Đang bật: Chế độ Nâng cao' : 'Chế độ Cơ bản'}
+            </button>
           )}
         </div>
 
         {/* Status Message */}
         {statusMsg && (
-          <div className={`px-6 py-2.5 text-xs flex items-start gap-2 border-b ${
-            statusMsg.type === 'ok'
-              ? 'bg-emerald-950/50 text-emerald-300 border-emerald-800/50'
-              : statusMsg.type === 'warn'
-              ? 'bg-amber-950/50 text-amber-200 border-amber-800/50'
-              : 'bg-rose-950/60 text-rose-300 border-rose-800/50'
-          }`}>
-            {statusMsg.type === 'ok' ? <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" /> :
-             statusMsg.type === 'warn' ? <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" /> :
-             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />}
+          <div className={`px-6 py-2.5 text-xs font-medium flex items-start gap-2 border-b shrink-0 ${statusMsg.type === 'ok'
+            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+            : statusMsg.type === 'warn'
+              ? 'bg-amber-50 text-amber-900 border-amber-200'
+              : 'bg-rose-50 text-rose-800 border-rose-200'
+            }`}>
+            {statusMsg.type === 'ok' ? <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" /> :
+              statusMsg.type === 'warn' ? <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" /> :
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600" />}
             <span>{String(statusMsg.text)}</span>
           </div>
         )}
 
         {/* Modal Body */}
-        <div className="p-6 overflow-y-auto flex-1 space-y-5">
+        <div className="p-6 overflow-y-auto flex-1 space-y-5 bg-[#EEF2EF]">
 
           {/* ═══ STEP 1: THIẾT LẬP & NGUỒN ẢNH ═══ */}
           {activeStep === 1 && (
             <div className="space-y-5">
-              {/* Row 1: Ngành hàng + Thương hiệu + Tên sản phẩm */}
+              {/* Row 1: Ngành hàng + Tên sản phẩm + Thương hiệu */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-200 mb-1">
-                    Ngành hàng (Preset đa ngành) <span className="text-rose-400">*</span>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Ngành hàng <span className="text-rose-500">*</span>
                   </label>
                   <select
                     value={industry}
                     onChange={(e) => handleIndustryChange(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                    className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   >
                     {industriesList.map(p => (
                       <option key={p.id} value={p.id}>{p.name}</option>
                     ))}
                   </select>
                   {currentIndustryMeta?.compliance_note && (
-                    <p className="text-[10px] text-slate-400 mt-1">{currentIndustryMeta.compliance_note}</p>
+                    <p className="text-[11px] text-slate-500 mt-1 leading-snug">{currentIndustryMeta.compliance_note}</p>
                   )}
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-200 mb-1">
-                    Tên sản phẩm <span className="text-rose-400">*</span>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Tên sản phẩm <span className="text-rose-500">*</span>
                   </label>
                   <input
                     type="text"
                     value={productName}
                     onChange={(e) => setProductName(e.target.value)}
                     placeholder="VD: Serum Niacinamide 10% PureGlow"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                    className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   />
-                  <p className="text-[10px] text-slate-500 mt-1">Tên chính xác giúp AI dựng bối cảnh đúng phân khúc.</p>
+                  <p className="text-[11px] text-slate-500 mt-1">Tên chính xác giúp AI dựng bối cảnh đúng phân khúc.</p>
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-200 mb-1">
-                    Thương hiệu <span className="text-slate-500 font-normal">(tùy chọn)</span>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Thương hiệu <span className="text-slate-400 font-normal">(tùy chọn)</span>
                   </label>
                   <input
                     type="text"
                     value={brandName}
                     onChange={(e) => setBrandName(e.target.value)}
                     placeholder="VD: PureGlow Vietnam"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-indigo-500"
+                    className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   />
                 </div>
               </div>
 
-              {/* Row 2: Mục tiêu ảnh + USP + Thông điệp */}
+              {/* Row 2: Mục tiêu ảnh + USP + Bối cảnh */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-200 mb-1">Mục tiêu ảnh</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">Mục tiêu ảnh</label>
                   <select
                     value={objective}
                     onChange={(e) => setObjective(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+                    className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-900 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   >
                     {(objectivesList.length ? objectivesList : [
                       { id: 'product_showcase', name: 'Giới thiệu sản phẩm' },
@@ -635,71 +676,71 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-200 mb-1">
-                    USP / Điểm nổi bật <span className="text-slate-500 font-normal">(tùy chọn)</span>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    USP / Điểm nổi bật <span className="text-slate-400 font-normal">(tùy chọn)</span>
                   </label>
                   <input
                     type="text"
                     value={usp}
                     onChange={(e) => setUsp(e.target.value)}
                     placeholder="VD: Chai thủy tinh mờ, kết cấu thẩm thấu nhanh"
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+                    className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-200 mb-1">
-                    Bối cảnh mong muốn <span className="text-slate-500 font-normal">(tùy chọn)</span>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Bối cảnh mong muốn <span className="text-slate-400 font-normal">(tùy chọn)</span>
                   </label>
                   <input
                     type="text"
                     value={setting}
                     onChange={(e) => setSetting(e.target.value)}
                     placeholder={currentIndustryMeta?.default_setting || 'Bục đá sáng, ánh sáng studio'}
-                    className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+                    className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15"
                   />
                 </div>
               </div>
 
-              {/* Upload ảnh sản phẩm gốc */}
-              <div className="p-4 rounded-xl border-2 border-dashed border-slate-700 bg-slate-950/50 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Upload ảnh sản phẩm gốc & Chế độ dựng */}
+              <div className="p-4 rounded-2xl border border-slate-200 bg-white shadow-2xs space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-3">
                     {uploadedProduct ? (
-                      <img src={uploadedProduct.url} alt="Product" className="w-16 h-16 object-contain rounded-lg bg-slate-900 border border-slate-700" />
+                      <img src={uploadedProduct.url} alt="Product" className="w-14 h-14 object-contain rounded-xl bg-slate-50 border border-slate-200 p-1" />
                     ) : (
-                      <div className="w-16 h-16 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center text-slate-500">
+                      <div className="w-14 h-14 rounded-xl bg-indigo-50/70 border border-dashed border-indigo-200 flex items-center justify-center text-indigo-500 shrink-0">
                         <ImageIcon className="w-6 h-6" />
                       </div>
                     )}
                     <div>
-                      <div className="text-xs font-bold text-white flex items-center gap-1.5">
-                        Ảnh sản phẩm gốc (Khuyên dùng)
-                        <span className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
-                          <ShieldCheck className="w-3 h-3" /> Giữ nguyên 100% bao bì & nhãn
+                      <div className="text-xs font-bold text-slate-900 flex flex-wrap items-center gap-2">
+                        <span>Ảnh sản phẩm gốc (Khuyên dùng)</span>
+                        <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 inline-flex items-center gap-1">
+                          <ShieldCheck className="w-3 h-3" /> Giữ nguyên 100% bao bì &amp; nhãn
                         </span>
                       </div>
                       {uploadedProduct ? (
-                        <p className="text-[11px] text-emerald-300 mt-0.5">
+                        <p className="text-[11px] text-emerald-700 font-medium mt-0.5">
                           {uploadedProduct.filename} ({uploadedProduct.w}×{uploadedProduct.h}px) • Đã kiểm tra MIME thật
                         </p>
                       ) : (
-                        <p className="text-[11px] text-slate-400 mt-0.5">
+                        <p className="text-[11px] text-slate-500 mt-0.5">
                           Tải PNG trong suốt hoặc JPG/WebP nền trơn (≤ 10MB). Hệ thống tự tách nền và ghép bảo toàn nhãn mác.
                         </p>
                       )}
                     </div>
                   </div>
 
-                  <label className="cursor-pointer px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-semibold flex items-center gap-1.5 shadow transition">
+                  <label className="cursor-pointer px-4 py-2 bg-[#C43E1F] hover:bg-[#A63318] text-white rounded-xl text-xs font-semibold flex items-center gap-1.5 shadow-xs transition">
                     <Upload className="w-3.5 h-3.5" />
                     {uploadingSlot === 'product_raw' ? 'Đang tải...' : (uploadedProduct ? 'Đổi ảnh sản phẩm' : 'Tải ảnh sản phẩm')}
                     <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => handleAssetUpload(e, 'product_raw')} className="hidden" />
                   </label>
                 </div>
 
-                {/* Chế độ xử lý sản phẩm & Provider */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-2 border-t border-slate-800">
+                {/* 3 Chế độ xử lý sản phẩm */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-3 border-t border-slate-100">
                   {[
                     {
                       id: 'composite',
@@ -710,7 +751,7 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                     {
                       id: 'ai_redraw_experimental',
                       title: 'AI Vẽ Lại (Thử nghiệm)',
-                      desc: 'AI vẽ theo ảnh tham chiếu — bắt buộc kiểm tra nhãn trước khi lưu.',
+                      desc: 'AI vẽ theo ảnh tham chiếu — cần kiểm tra nhãn trước khi lưu.',
                       icon: AlertTriangle
                     },
                     {
@@ -719,44 +760,46 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                       desc: 'Poster typography cục bộ ($0), gắn nhãn rõ không phải ảnh AI.',
                       icon: ImageIcon
                     }
-                  ].map(m => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setCreativeMode(m.id)}
-                      className={`p-2.5 rounded-lg border text-left transition ${
-                        creativeMode === m.id
-                          ? 'bg-indigo-600/20 border-indigo-500 text-white'
-                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="text-xs font-bold flex items-center gap-1.5">
-                        <m.icon className="w-3.5 h-3.5 text-indigo-400" />
-                        {m.title}
-                      </div>
-                      <p className="text-[10px] text-slate-400 mt-0.5">{m.desc}</p>
-                    </button>
-                  ))}
+                  ].map(m => {
+                    const active = creativeMode === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => setCreativeMode(m.id)}
+                        className={`p-3 rounded-xl border text-left transition cursor-pointer ${active
+                          ? 'bg-indigo-50/70 border-indigo-500 ring-1 ring-indigo-500/20 text-slate-900'
+                          : 'bg-slate-50/70 border-slate-200 text-slate-600 hover:bg-slate-100/70 hover:border-slate-300'
+                          }`}
+                      >
+                        <div className="text-xs font-bold flex items-center gap-1.5 text-slate-900">
+                          <m.icon className={`w-3.5 h-3.5 ${active ? 'text-[#C43E1F]' : 'text-slate-400'}`} />
+                          <span>{m.title}</span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 mt-1 leading-snug">{m.desc}</p>
+                      </button>
+                    );
+                  })}
                 </div>
 
-                {/* Fallback minh bạch khi AI chưa bật billing / thiếu key */}
+                {/* Provider & Fallback */}
                 {creativeMode !== 'graphic_poster' && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-800 text-[11px]">
-                    <label className="flex items-center gap-2 text-slate-300 cursor-pointer">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
+                    <label className="flex items-center gap-2 text-slate-600 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={allowLocalFallback}
                         onChange={(e) => setAllowLocalFallback(e.target.checked)}
-                        className="rounded bg-slate-900 border-slate-700 text-indigo-600"
+                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
                       />
-                      <span>
-                        Cho phép dự phòng bằng <strong>Studio Composite cục bộ (Pillow, ai_generated=false)</strong> nếu AI Provider thiếu key hoặc chạm HTTP 429
+                      <span className="text-[11px]">
+                        Cho phép dự phòng bằng <strong>Studio Composite cục bộ (Pillow)</strong> nếu AI Provider chạm giới hạn
                       </span>
                     </label>
                     <select
                       value={providerChoice}
                       onChange={(e) => setProviderChoice(e.target.value)}
-                      className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-[11px] text-slate-200"
+                      className="bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-[11px] font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
                     >
                       <option value="auto">Provider: Tự động (Cloudflare FLUX → Gemini → OpenAI)</option>
                       <option value="cloudflare_flux">Chỉ dùng Cloudflare FLUX.1 (Miễn phí • $0)</option>
@@ -768,13 +811,13 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                 )}
               </div>
 
-              {/* Phong cách (cho phép kết hợp) + Tỷ lệ + Số biến thể */}
+              {/* Phong cách + Tỷ lệ + Số biến thể */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                <div className="lg:col-span-7">
-                  <label className="block text-xs font-semibold text-slate-200 mb-1.5">
-                    Thư viện phong cách theo ngành <span className="text-slate-400 font-normal">(chọn 1–3 phong cách để kết hợp)</span>
+                <div className="lg:col-span-7 bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs">
+                  <label className="block text-xs font-bold text-slate-800 mb-2">
+                    Thư viện phong cách <span className="text-slate-400 font-normal">(chọn 1–3 phong cách để kết hợp)</span>
                   </label>
-                  <div className="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto pr-1">
+                  <div className="grid grid-cols-2 gap-2 max-h-52 overflow-y-auto pr-1">
                     {filteredStyles.map(st => {
                       const active = selectedStyles.includes(st.id);
                       return (
@@ -782,70 +825,67 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                           key={st.id}
                           type="button"
                           onClick={() => toggleStyle(st.id)}
-                          className={`p-2.5 rounded-lg border text-left text-xs transition ${
-                            active
-                              ? 'bg-indigo-600/20 border-indigo-500 text-white'
-                              : 'bg-slate-950 border-slate-800 text-slate-400 hover:text-slate-200'
-                          }`}
+                          className={`p-2.5 rounded-xl border text-left text-xs transition cursor-pointer ${active
+                            ? 'bg-indigo-50/70 border-indigo-500 ring-1 ring-indigo-500/20'
+                            : 'bg-slate-50/60 border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                            }`}
                         >
                           <div className="flex items-center justify-between gap-1">
-                            <span className="font-semibold text-slate-100 truncate">{st.name}</span>
-                            {active && <Check className="w-3.5 h-3.5 text-indigo-400 shrink-0" />}
+                            <span className="font-semibold text-slate-900 truncate">{st.name}</span>
+                            {active && <Check className="w-3.5 h-3.5 text-[#C43E1F] shrink-0" />}
                           </div>
-                          <div className="text-[10px] text-indigo-300/80">{st.group}</div>
-                          <div className="text-[10px] text-slate-400 line-clamp-1 mt-0.5">{st.description}</div>
+                          <div className="text-[10px] font-medium text-indigo-600">{st.group}</div>
+                          <div className="text-[10px] text-slate-500 line-clamp-1 mt-0.5">{st.description}</div>
                         </button>
                       );
                     })}
                   </div>
                   {selectedStyles.includes('before_after_verified') && (
-                    <label className="mt-2 p-2.5 rounded-lg bg-amber-950/40 border border-amber-700/50 flex items-start gap-2 text-[11px] text-amber-200 cursor-pointer">
+                    <label className="mt-2.5 p-2.5 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2 text-[11px] text-amber-900 cursor-pointer">
                       <input
                         type="checkbox"
                         checked={beforeAfterConfirmed}
                         onChange={(e) => setBeforeAfterConfirmed(e.target.checked)}
-                        className="mt-0.5 rounded bg-slate-900 border-amber-600"
+                        className="mt-0.5 rounded border-amber-400 text-amber-600"
                       />
                       <span>Tôi xác nhận đã tải ảnh/dữ liệu Before–After có thật, có bằng chứng kiểm nghiệm (nghiêm cấm AI tạo before-after giả).</span>
                     </label>
                   )}
                 </div>
 
-                <div className="lg:col-span-5 space-y-4">
+                <div className="lg:col-span-5 bg-white p-4 rounded-2xl border border-slate-200 shadow-2xs space-y-4">
                   <div>
-                    <label className="block text-xs font-semibold text-slate-200 mb-1.5">Tỷ lệ khung hình</label>
+                    <label className="block text-xs font-bold text-slate-800 mb-2">Tỷ lệ khung hình</label>
                     <div className="grid grid-cols-3 gap-2">
                       {ratiosList.map(r => (
                         <button
                           key={r.ratio}
                           type="button"
                           onClick={() => setAspectRatio(r.ratio)}
-                          className={`p-2 rounded-lg border text-center text-xs transition ${
-                            aspectRatio === r.ratio
-                              ? 'bg-indigo-600/20 border-indigo-500 text-white'
-                              : 'bg-slate-950 border-slate-800 text-slate-400'
-                          }`}
+                          className={`p-2 rounded-xl border text-center text-xs transition cursor-pointer ${aspectRatio === r.ratio
+                            ? 'bg-indigo-50 border-indigo-500 text-indigo-900 ring-1 ring-indigo-500/20'
+                            : 'bg-slate-50/70 border-slate-200 text-slate-600 hover:border-slate-300'
+                            }`}
                         >
                           <div className="font-bold">{r.ratio}</div>
-                          <div className="text-[10px] text-slate-500">{r.width}×{r.height}</div>
+                          <div className="text-[10px] text-slate-500 font-mono">{r.width}×{r.height}</div>
                         </button>
                       ))}
                     </div>
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold text-slate-200 mb-1.5">Số lượng biến thể sinh ra</label>
+                    <label className="block text-xs font-bold text-slate-800 mb-2">Số lượng biến thể sinh ra</label>
                     <div className="flex gap-2">
                       {[1, 2, 3, 4].map(num => (
                         <button
                           key={num}
                           type="button"
                           onClick={() => setVariantsCount(num)}
-                          className={`flex-1 py-1.5 rounded-lg border text-xs font-bold transition ${
-                            variantsCount === num
-                              ? 'bg-indigo-600 text-white border-indigo-500'
-                              : 'bg-slate-950 border-slate-800 text-slate-400'
-                          }`}
+                          className={`flex-1 py-2 rounded-xl border text-xs font-bold transition cursor-pointer ${variantsCount === num
+                            ? 'bg-[#C43E1F] text-white border-[#C43E1F] shadow-xs'
+                            : 'bg-slate-50/70 border-slate-200 text-slate-600 hover:border-slate-300'
+                            }`}
                         >
                           {num} ảnh
                         </button>
@@ -855,45 +895,43 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                 </div>
               </div>
 
-              {/* CHẾ ĐỘ NÂNG CAO (Phase 1.3) */}
+              {/* CHẾ ĐỘ NÂNG CAO */}
               {isAdvanced && (
-                <div className="p-4 rounded-xl bg-slate-950/70 border border-purple-500/30 space-y-4">
-                  <div className="text-xs font-bold text-purple-300 flex items-center gap-1.5">
+                <div className="p-4 rounded-2xl bg-white border border-indigo-200/80 shadow-2xs space-y-4">
+                  <div className="text-xs font-bold text-[#14332B] flex items-center gap-1.5">
                     <Sliders className="w-3.5 h-3.5" /> Thiết lập Nâng cao (Tùy chọn)
                   </div>
 
-                  {/* Mô tả & thông điệp */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                     <div>
-                      <label className="block font-medium text-slate-300 mb-1">Mô tả sản phẩm chi tiết</label>
+                      <label className="block font-semibold text-slate-700 mb-1">Mô tả sản phẩm chi tiết</label>
                       <input
                         type="text"
                         value={productDesc}
                         onChange={(e) => setProductDesc(e.target.value)}
                         placeholder="VD: Chai 30ml ống nhỏ giọt, tinh chất trong suốt"
-                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
                       />
                     </div>
                     <div>
-                      <label className="block font-medium text-slate-300 mb-1">Thông điệp chiến dịch</label>
+                      <label className="block font-semibold text-slate-700 mb-1">Thông điệp chiến dịch</label>
                       <input
                         type="text"
                         value={keyMessage}
                         onChange={(e) => setKeyMessage(e.target.value)}
                         placeholder="VD: Phục hồi hàng rào ẩm dịu nhẹ cho da nhạy cảm"
-                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-slate-900"
                       />
                     </div>
                   </div>
 
-                  {/* Góc chụp + Nhân vật */}
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
                     <div>
-                      <label className="block font-medium text-slate-300 mb-1">Góc chụp & Bố cục</label>
+                      <label className="block font-semibold text-slate-700 mb-1">Góc chụp &amp; Bố cục</label>
                       <select
                         value={compositionOption}
                         onChange={(e) => setCompositionOption(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                        className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-slate-900"
                       >
                         {(compositionsList.length ? compositionsList : [
                           { id: 'close_up', name: 'Cận cảnh (Close-up)' },
@@ -909,11 +947,11 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                     </div>
 
                     <div>
-                      <label className="block font-medium text-slate-300 mb-1">Nhân vật trong ảnh</label>
+                      <label className="block font-semibold text-slate-700 mb-1">Nhân vật trong ảnh</label>
                       <select
                         value={characterOption}
                         onChange={(e) => setCharacterOption(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                        className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-slate-900"
                       >
                         {(charactersList.length ? charactersList : [
                           { id: 'none', name: 'Không người (Chỉ sản phẩm)' },
@@ -926,64 +964,63 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                     </div>
 
                     <div>
-                      <label className="block font-medium text-slate-300 mb-1">Mô tả tư thế / trang phục</label>
+                      <label className="block font-semibold text-slate-700 mb-1">Mô tả tư thế / trang phục</label>
                       <input
                         type="text"
                         value={characterDetails}
                         onChange={(e) => setCharacterDetails(e.target.value)}
                         disabled={characterOption === 'none'}
                         placeholder="VD: tuổi ~25-30, áo linen trắng, biểu cảm thư thái"
-                        className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white disabled:opacity-40"
+                        className="w-full bg-white border border-slate-300 rounded-lg px-2.5 py-2 text-slate-900 disabled:bg-slate-100 disabled:text-slate-400"
                       />
-                      <p className="text-[10px] text-slate-500 mt-0.5">Không mô tả đặc điểm nhạy cảm hoặc giống người nổi tiếng.</p>
                     </div>
                   </div>
 
                   {/* Ảnh tham khảo Phong cách / Bố cục / Người mẫu */}
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs pt-2 border-t border-slate-800">
-                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1.5">
-                      <div className="font-semibold text-slate-200">Ảnh tham khảo phong cách</div>
-                      <label className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 rounded text-[11px] text-slate-200">
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs pt-2 border-t border-slate-100">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                      <div className="font-semibold text-slate-800">Ảnh tham khảo phong cách</div>
+                      <label className="cursor-pointer inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-medium text-slate-700">
                         <Upload className="w-3 h-3" /> {styleRef ? styleRef.filename : 'Chọn ảnh phong cách'}
                         <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => handleAssetUpload(e, 'style_reference')} className="hidden" />
                       </label>
                     </div>
-                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1.5">
-                      <div className="font-semibold text-slate-200">Ảnh tham khảo bố cục</div>
-                      <label className="cursor-pointer inline-flex items-center gap-1 px-2.5 py-1 bg-slate-800 hover:bg-slate-700 rounded text-[11px] text-slate-200">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                      <div className="font-semibold text-slate-800">Ảnh tham khảo bố cục</div>
+                      <label className="cursor-pointer inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-medium text-slate-700">
                         <Upload className="w-3 h-3" /> {layoutRef ? layoutRef.filename : 'Chọn ảnh bố cục'}
                         <input type="file" accept="image/png,image/jpeg,image/webp" onChange={(e) => handleAssetUpload(e, 'layout_reference')} className="hidden" />
                       </label>
                     </div>
-                    <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 space-y-1.5">
-                      <div className="font-semibold text-slate-200">Ảnh người mẫu tham chiếu</div>
-                      <label className="flex items-center gap-1.5 text-[10px] text-amber-300 cursor-pointer">
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1.5">
+                      <div className="font-semibold text-slate-800">Ảnh người mẫu tham chiếu</div>
+                      <label className="flex items-center gap-1.5 text-[10px] text-amber-700 font-medium cursor-pointer">
                         <input
                           type="checkbox"
                           checked={modelRightsConfirmed}
                           onChange={(e) => setModelRightsConfirmed(e.target.checked)}
-                          className="rounded bg-slate-950 border-slate-700"
+                          className="rounded border-slate-300 text-indigo-600"
                         />
                         Xác nhận có quyền sử dụng hợp pháp
                       </label>
-                      <label className={`inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] ${modelRightsConfirmed ? 'cursor-pointer bg-slate-800 hover:bg-slate-700 text-slate-200' : 'opacity-40 cursor-not-allowed bg-slate-800 text-slate-500'}`}>
+                      <label className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-medium border ${modelRightsConfirmed ? 'cursor-pointer bg-white hover:bg-slate-100 border-slate-300 text-slate-700' : 'opacity-45 cursor-not-allowed bg-slate-100 border-slate-200 text-slate-400'}`}>
                         <Upload className="w-3 h-3" /> {modelRef ? modelRef.filename : 'Chọn ảnh người mẫu'}
                         <input type="file" disabled={!modelRightsConfirmed} accept="image/png,image/jpeg,image/webp" onChange={(e) => handleAssetUpload(e, 'model_reference')} className="hidden" />
                       </label>
                     </div>
                   </div>
 
-                  {/* Văn bản trên ảnh (Mặc định TẮT — ghép bằng Pillow + Brand Auditor) */}
-                  <div className="pt-2 border-t border-slate-800 space-y-2">
+                  {/* Văn bản trên ảnh */}
+                  <div className="pt-2 border-t border-slate-100 space-y-2">
                     <div className="flex items-center justify-between">
-                      <label className="text-xs font-semibold text-slate-200">
+                      <label className="text-xs font-semibold text-slate-800">
                         Chèn chữ lên ảnh bằng Pillow <span className="text-slate-400 font-normal">(Mặc định TẮT để ảnh sạch; tự động qua Brand Auditor)</span>
                       </label>
                       <input
                         type="checkbox"
                         checked={includeText}
                         onChange={(e) => setIncludeText(e.target.checked)}
-                        className="w-4 h-4 text-indigo-600 rounded bg-slate-900 border-slate-700 cursor-pointer"
+                        className="w-4 h-4 text-indigo-600 rounded border-slate-300 cursor-pointer"
                       />
                     </div>
                     {includeText && (
@@ -993,43 +1030,43 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                           value={badgeText}
                           onChange={(e) => setBadgeText(e.target.value)}
                           placeholder="Huy hiệu góc trên (VD: NEW 2026)"
-                          className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                          className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900"
                         />
                         <input
                           type="text"
                           value={sloganText}
                           onChange={(e) => setSloganText(e.target.value)}
                           placeholder="Slogan / Khuyến mãi (VD: Dịu nhẹ cho da)"
-                          className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                          className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900"
                         />
                         <input
                           type="text"
                           value={ctaText}
                           onChange={(e) => setCtaText(e.target.value)}
                           placeholder="Nút CTA (VD: Khám phá ngay)"
-                          className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-white"
+                          className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900"
                         />
                       </div>
                     )}
                   </div>
 
-                  {/* Thanh trượt sáng tạo / bám ảnh gốc / chân thực & nhãn AI */}
-                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-slate-800 text-[11px] text-slate-300">
+                  {/* Thanh trượt */}
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 pt-2 border-t border-slate-100 text-[11px] text-slate-700">
                     <div>
-                      <div className="flex justify-between"><span>Mức sáng tạo</span><span className="font-mono">{Math.round(creativity * 100)}%</span></div>
-                      <input type="range" min="0.1" max="1" step="0.1" value={creativity} onChange={(e) => setCreativity(Number(e.target.value))} className="w-full" />
+                      <div className="flex justify-between font-medium"><span>Mức sáng tạo</span><span className="font-mono text-indigo-600">{Math.round(creativity * 100)}%</span></div>
+                      <input type="range" min="0.1" max="1" step="0.1" value={creativity} onChange={(e) => setCreativity(Number(e.target.value))} className="w-full accent-indigo-600" />
                     </div>
                     <div>
-                      <div className="flex justify-between"><span>Bám ảnh gốc</span><span className="font-mono">{Math.round(fidelity * 100)}%</span></div>
-                      <input type="range" min="0.2" max="1" step="0.1" value={fidelity} onChange={(e) => setFidelity(Number(e.target.value))} className="w-full" />
+                      <div className="flex justify-between font-medium"><span>Bám ảnh gốc</span><span className="font-mono text-indigo-600">{Math.round(fidelity * 100)}%</span></div>
+                      <input type="range" min="0.2" max="1" step="0.1" value={fidelity} onChange={(e) => setFidelity(Number(e.target.value))} className="w-full accent-indigo-600" />
                     </div>
                     <div>
-                      <div className="flex justify-between"><span>Độ chân thực</span><span className="font-mono">{Math.round(realism * 100)}%</span></div>
-                      <input type="range" min="0.3" max="1" step="0.1" value={realism} onChange={(e) => setRealism(Number(e.target.value))} className="w-full" />
+                      <div className="flex justify-between font-medium"><span>Độ chân thực</span><span className="font-mono text-indigo-600">{Math.round(realism * 100)}%</span></div>
+                      <input type="range" min="0.3" max="1" step="0.1" value={realism} onChange={(e) => setRealism(Number(e.target.value))} className="w-full accent-indigo-600" />
                     </div>
-                    <label className="flex items-center gap-2 cursor-pointer">
-                      <input type="checkbox" checked={aiDisclosureLabel} onChange={(e) => setAiDisclosureLabel(e.target.checked)} className="rounded bg-slate-900 border-slate-700" />
-                      <span>Gắn cờ "Nội dung do AI tạo" khi xuất bản</span>
+                    <label className="flex items-center gap-2 cursor-pointer font-medium">
+                      <input type="checkbox" checked={aiDisclosureLabel} onChange={(e) => setAiDisclosureLabel(e.target.checked)} className="rounded border-slate-300 text-indigo-600" />
+                      <span>Gắn cờ &quot;Nội dung do AI tạo&quot;</span>
                     </label>
                   </div>
                 </div>
@@ -1040,21 +1077,21 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
           {/* ═══ STEP 2: AI VIẾT PROMPT & TÓM TẮT TRƯỚC KHI CHẠY ═══ */}
           {activeStep === 2 && (
             <div className="space-y-4">
-              {/* Tóm tắt trước khi gửi AI (Quy tắc A3.19) */}
-              <div className="p-3.5 rounded-xl bg-slate-950/70 border border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                <div><span className="text-slate-500 block text-[10px]">SẢN PHẨM</span><strong className="text-white">{productName || '—'}</strong></div>
-                <div><span className="text-slate-500 block text-[10px]">CHẾ ĐỘ</span><strong className="text-indigo-300">{creativeMode}</strong></div>
-                <div><span className="text-slate-500 block text-[10px]">TỶ LỆ / BIẾN THỂ</span><strong className="text-white">{aspectRatio} • {variantsCount} ảnh</strong></div>
-                <div><span className="text-slate-500 block text-[10px]">ƯỚC TÍNH CHI PHÍ</span><strong className="text-emerald-400">{estimatedCostUsd > 0 ? `$${estimatedCostUsd}` : '$0'}</strong></div>
+              <div className="p-4 rounded-2xl bg-white border border-slate-200 grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs shadow-2xs">
+                <div><span className="text-slate-400 block text-[10px] font-semibold">SẢN PHẨM</span><strong className="text-slate-900">{productName || '—'}</strong></div>
+                <div><span className="text-slate-400 block text-[10px] font-semibold">CHẾ ĐỘ</span><strong className="text-[#C43E1F]">{creativeMode}</strong></div>
+                <div><span className="text-slate-400 block text-[10px] font-semibold">TỶ LỆ / BIẾN THỂ</span><strong className="text-slate-900">{aspectRatio} • {variantsCount} ảnh</strong></div>
+                <div><span className="text-slate-400 block text-[10px] font-semibold">ƯỚC TÍNH CHI PHÍ</span><strong className="text-emerald-700">{estimatedCostUsd > 0 ? `$${estimatedCostUsd}` : '$0'}</strong></div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-200 mb-1.5 flex items-center justify-between">
+              <div className="bg-white p-4 rounded-2xl border border-slate-200 space-y-3 shadow-2xs">
+                <label className="text-xs font-bold text-slate-800 flex items-center justify-between">
                   <span>Prompt gửi tới mô hình sinh ảnh (Bạn có thể sửa trực tiếp)</span>
                   <button
+                    type="button"
                     onClick={handleAIPromptAssist}
                     disabled={isGeneratingPrompt}
-                    className="text-indigo-400 hover:text-indigo-300 text-xs flex items-center gap-1"
+                    className="text-[#C43E1F] hover:text-indigo-800 text-xs font-semibold flex items-center gap-1 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${isGeneratingPrompt ? 'animate-spin' : ''}`} />
                     AI viết lại prompt
@@ -1065,23 +1102,23 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                   value={promptText}
                   onChange={(e) => setPromptText(e.target.value)}
                   placeholder="Mô tả bối cảnh, ánh sáng, vật liệu, góc máy..."
-                  className="w-full bg-slate-950 border border-slate-700 rounded-xl p-3 text-xs text-white leading-relaxed focus:outline-none focus:border-indigo-500 font-mono"
+                  className="w-full bg-slate-50 border border-slate-300 rounded-xl p-3 text-xs text-slate-900 leading-relaxed focus:outline-none focus:border-indigo-500 font-mono"
                 />
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Negative Prompt (Các yếu tố loại trừ)</label>
+                  <input
+                    type="text"
+                    value={negPromptText}
+                    onChange={(e) => setNegPromptText(e.target.value)}
+                    placeholder="blurry, distorted labels, watermark..."
+                    className="w-full bg-slate-50 border border-slate-300 rounded-lg px-3 py-2 text-xs text-slate-800 font-mono"
+                  />
+                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-400 mb-1.5">Negative Prompt (Các yếu tố loại trừ)</label>
-                <input
-                  type="text"
-                  value={negPromptText}
-                  onChange={(e) => setNegPromptText(e.target.value)}
-                  placeholder="blurry, distorted labels, watermark..."
-                  className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs text-slate-300 font-mono"
-                />
-              </div>
-
-              <div className="p-3 rounded-lg bg-indigo-950/30 border border-indigo-800/40 text-xs text-indigo-200 flex items-start gap-2">
-                <Info className="w-4 h-4 shrink-0 text-indigo-400 mt-0.5" />
+              <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200 text-xs text-indigo-900 flex items-start gap-2">
+                <Info className="w-4 h-4 shrink-0 text-indigo-600 mt-0.5" />
                 <span>
                   {uploadedProduct && creativeMode === 'composite'
                     ? 'Chế độ Composite đang bật: ảnh sản phẩm gốc của bạn được bảo toàn nguyên vẹn 100% bao bì và nhãn mác, chỉ dựng bối cảnh & bóng đổ xung quanh.'
@@ -1094,10 +1131,8 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
           {/* ═══ STEP 3: SO SÁNH BIẾN THỂ ═══ */}
           {activeStep === 3 && (
             <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-semibold text-white">
-                  Kết quả {variantsResult.length} biến thể — Nhấp chọn 1 ảnh để áp dụng cho bài viết:
-                </div>
+              <div className="text-xs font-bold text-slate-800">
+                Kết quả {variantsResult.length} biến thể — Nhấp chọn 1 ảnh để áp dụng cho bài viết:
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
@@ -1108,48 +1143,46 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                     <div
                       key={idx}
                       onClick={() => setSelectedVariantUrl(v.image_url)}
-                      className={`relative group rounded-xl overflow-hidden border-2 cursor-pointer transition flex flex-col bg-slate-950 ${
-                        isSelected ? 'border-indigo-500 shadow-lg shadow-indigo-500/20' : 'border-slate-800 hover:border-slate-700'
-                      }`}
+                      className={`relative group rounded-2xl overflow-hidden border-2 cursor-pointer transition flex flex-col bg-white ${isSelected ? 'border-[#C43E1F] shadow-md shadow-indigo-500/15' : 'border-slate-200 hover:border-slate-300'
+                        }`}
                     >
-                      <div className="aspect-square relative overflow-hidden bg-slate-900 flex items-center justify-center">
-                        <img src={v.image_url} alt={`Variant ${idx + 1}`} className="w-full h-full object-contain bg-slate-950" />
+                      <div className="aspect-square relative overflow-hidden bg-slate-100 flex items-center justify-center">
+                        <img src={v.image_url} alt={`Variant ${idx + 1}`} className="w-full h-full object-contain" />
                         {isSelected && (
-                          <div className="absolute top-2 right-2 bg-indigo-600 text-white rounded-full p-1 shadow">
+                          <div className="absolute top-2.5 right-2.5 bg-[#C43E1F] text-white rounded-full p-1 shadow">
                             <Check className="w-3.5 h-3.5" />
                           </div>
                         )}
-                        <div className={`absolute top-2 left-2 text-[10px] px-2 py-0.5 rounded font-semibold backdrop-blur-sm ${
-                          v.ai_generated
-                            ? 'bg-emerald-600/85 text-white'
-                            : 'bg-amber-600/90 text-white'
-                        }`}>
+                        <div className={`absolute top-2.5 left-2.5 text-[10px] px-2 py-0.5 rounded-md font-semibold shadow-xs ${v.ai_generated
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-amber-500 text-white'
+                          }`}>
                           {v.ai_generated ? 'AI Generated' : 'Cục bộ (Pillow)'}
                         </div>
-                        <div className="absolute bottom-2 left-2 bg-black/70 backdrop-blur-sm text-[10px] text-white px-2 py-0.5 rounded font-mono">
+                        <div className="absolute bottom-2 left-2 bg-white/90 text-[10px] text-[#0F172A] border border-[#CBD5E1] px-2 py-0.5 rounded-md font-mono font-semibold shadow-xs">
                           {v.width}×{v.height} ({v.aspect_ratio})
                         </div>
                       </div>
 
-                      <div className="p-2.5 text-[11px] bg-slate-900/90 border-t border-slate-800 space-y-1">
+                      <div className="p-3 text-[11px] bg-white border-t border-slate-100 space-y-1">
                         <div className="flex items-center justify-between">
-                          <span className="font-semibold text-slate-200">Biến thể #{idx + 1}</span>
+                          <span className="font-bold text-slate-900">Biến thể #{idx + 1}</span>
                           <a
                             href={v.image_url}
                             download={`aura_variant_${idx + 1}.png`}
                             onClick={(e) => e.stopPropagation()}
-                            className="text-slate-400 hover:text-white p-1"
+                            className="text-slate-400 hover:text-indigo-600 p-1 rounded hover:bg-indigo-50 transition"
                             title="Tải ảnh về máy"
                           >
                             <Download className="w-3.5 h-3.5" />
                           </a>
                         </div>
-                        <div className="text-[10px] text-slate-400 truncate" title={meta.label || v.provider}>
+                        <div className="text-[10px] text-slate-500 truncate" title={meta.label || v.provider}>
                           {meta.label || v.provider}
                         </div>
                         {meta.product_preserved && (
-                          <div className="text-[10px] text-emerald-400 flex items-center gap-1">
-                            <ShieldCheck className="w-3 h-3" /> Bảo toàn sản phẩm gốc (hash: {meta.original_product_hash?.slice(0, 8)})
+                          <div className="text-[10px] text-emerald-700 font-medium flex items-center gap-1">
+                            <ShieldCheck className="w-3 h-3" /> Bảo toàn sản phẩm gốc ({meta.original_product_hash?.slice(0, 8)})
                           </div>
                         )}
                       </div>
@@ -1158,14 +1191,13 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                 })}
               </div>
 
-              {/* Xác nhận nhãn bao bì bắt buộc khi dùng chế độ AI vẽ lại thử nghiệm (Phase 1.2) */}
               {requiresPackagingCheck && (
-                <label className="p-3 rounded-xl bg-amber-950/50 border border-amber-700/60 flex items-start gap-2.5 text-xs text-amber-200 cursor-pointer">
+                <label className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-900 cursor-pointer">
                   <input
                     type="checkbox"
                     checked={packagingVerified}
                     onChange={(e) => setPackagingVerified(e.target.checked)}
-                    className="mt-0.5 rounded bg-slate-900 border-amber-500"
+                    className="mt-0.5 rounded border-amber-400 text-amber-600"
                   />
                   <span>
                     <strong>Xác nhận bắt buộc (Chế độ AI vẽ lại thử nghiệm):</strong> Tôi đã kiểm tra kỹ hình ảnh và xác nhận tên thương hiệu, nhãn mác và bao bì hiển thị chính xác sản phẩm thật trước khi lưu vào chiến dịch.
@@ -1178,34 +1210,33 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
           {/* ═══ STEP 4: LỊCH SỬ & PROMPT ĐÃ DÙNG ═══ */}
           {activeStep === 4 && (
             <div className="space-y-4">
-              <div className="text-xs font-semibold text-white">
+              <div className="text-xs font-bold text-slate-800">
                 Lịch sử tài nguyên ảnh đã tạo ({historyAssets.length} ảnh • {historyJobs.length} tác vụ)
               </div>
               {loadingHistory ? (
-                <div className="text-xs text-slate-400 py-8 text-center">Đang tải lịch sử từ cơ sở dữ liệu...</div>
+                <div className="text-xs text-slate-500 py-8 text-center">Đang tải lịch sử từ cơ sở dữ liệu...</div>
               ) : historyAssets.length === 0 ? (
-                <div className="text-xs text-slate-500 py-8 text-center border border-dashed border-slate-800 rounded-xl">
+                <div className="text-xs text-slate-500 py-10 text-center bg-white border border-dashed border-slate-300 rounded-2xl">
                   Chưa có ảnh nào được lưu trong thư viện chiến dịch này.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-3.5">
                   {historyAssets.map(a => (
-                    <div key={a.id} className="rounded-xl border border-slate-800 bg-slate-950 overflow-hidden flex flex-col">
-                      <div className="aspect-square bg-slate-900 relative">
+                    <div key={a.id} className="rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col shadow-2xs">
+                      <div className="aspect-square bg-slate-100 relative">
                         <img src={a.file_url} alt={a.asset_type} className="w-full h-full object-contain" />
-                        <span className={`absolute top-2 left-2 text-[10px] px-1.5 py-0.5 rounded font-semibold ${
-                          a.ai_generated ? 'bg-emerald-600/85 text-white' : 'bg-slate-700/90 text-slate-200'
-                        }`}>
+                        <span className={`absolute top-2 left-2 text-[10px] px-2 py-0.5 rounded-md font-semibold ${a.ai_generated ? 'bg-emerald-600 text-white' : 'bg-slate-700 text-white'
+                          }`}>
                           {a.ai_generated ? 'AI' : a.asset_type}
                         </span>
                       </div>
-                      <div className="p-2.5 text-[11px] space-y-1 flex-1 flex flex-col justify-between">
+                      <div className="p-3 text-[11px] space-y-1.5 flex-1 flex flex-col justify-between">
                         <div>
-                          <div className="font-mono text-[10px] text-slate-400">
+                          <div className="font-mono text-[10px] text-slate-500">
                             {a.provider} • {a.width}×{a.height} ({a.aspect_ratio || '—'})
                           </div>
                           {a.prompt && (
-                            <p className="text-[10px] text-slate-300 line-clamp-2 mt-1" title={a.prompt}>
+                            <p className="text-[10px] text-slate-600 line-clamp-2 mt-1" title={a.prompt}>
                               Prompt: {a.prompt}
                             </p>
                           )}
@@ -1216,7 +1247,7 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
                             onApplyImage(a.file_url);
                             onClose();
                           }}
-                          className="w-full mt-2 py-1.5 bg-indigo-600/90 hover:bg-indigo-600 text-white rounded-lg text-[11px] font-semibold transition"
+                          className="w-full mt-2 py-1.5 bg-[#C43E1F] hover:bg-[#A63318] text-white rounded-lg text-[11px] font-semibold transition cursor-pointer"
                         >
                           Dùng lại ảnh này
                         </button>
@@ -1230,33 +1261,51 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
         </div>
 
         {/* Footer Controls */}
-        <div className="px-6 py-4 bg-slate-950/90 border-t border-slate-800 flex items-center justify-between">
+        <div className="px-6 py-3.5 bg-white border-t border-slate-200/90 flex items-center justify-between gap-3 shrink-0">
           <div>
             {activeStep > 1 && activeStep <= 3 && (
               <button
+                type="button"
                 onClick={() => setActiveStep(prev => prev - 1)}
-                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-lg text-xs font-semibold transition"
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-semibold transition cursor-pointer"
               >
                 ← Quay lại
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2.5 flex-wrap justify-end">
+            {isGeneratingImages && jobProgress && (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-900">
+                <span className="font-mono font-bold text-[#C43E1F]">{jobProgress.pct}%</span>
+                <span className="max-w-[220px] truncate">{jobProgress.stage}</span>
+                {activeJobKey && (
+                  <button
+                    type="button"
+                    onClick={() => cancelBackgroundJob(activeJobKey)}
+                    className="px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-bold text-[10px] cursor-pointer"
+                  >
+                    Hủy
+                  </button>
+                )}
+              </div>
+            )}
             {activeStep === 1 && (
               <>
                 <button
+                  type="button"
                   onClick={handleAIPromptAssist}
                   disabled={isGeneratingPrompt}
-                  className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-indigo-300 border border-indigo-500/30 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition"
+                  className="px-4 py-2 bg-white hover:bg-indigo-50 text-[#14332B] border border-indigo-200 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer disabled:opacity-50"
                 >
                   <Wand2 className={`w-3.5 h-3.5 ${isGeneratingPrompt ? 'animate-spin' : ''}`} />
                   {isGeneratingPrompt ? 'AI đang viết...' : 'Bước 2: AI Viết & Xem Prompt'}
                 </button>
                 <button
+                  type="button"
                   onClick={handleExecuteGenerate}
                   disabled={isGeneratingImages}
-                  className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center gap-2 shadow-lg shadow-indigo-600/30 transition disabled:opacity-50"
+                  className="px-5 py-2 bg-[#C43E1F] hover:bg-[#A63318] text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm shadow-indigo-500/25 transition cursor-pointer disabled:opacity-50"
                 >
                   <Sparkles className={`w-4 h-4 ${isGeneratingImages ? 'animate-spin' : ''}`} />
                   {isGeneratingImages ? 'Đang tạo biến thể...' : `Sinh ${variantsCount} Biến Thể Ngay`}
@@ -1266,9 +1315,10 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
 
             {activeStep === 2 && (
               <button
+                type="button"
                 onClick={handleExecuteGenerate}
                 disabled={isGeneratingImages}
-                className="px-5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-bold flex items-center gap-2 shadow-lg shadow-indigo-600/30 transition disabled:opacity-50"
+                className="px-5 py-2 bg-[#C43E1F] hover:bg-[#A63318] text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm shadow-indigo-500/25 transition cursor-pointer disabled:opacity-50"
               >
                 <Sparkles className={`w-4 h-4 ${isGeneratingImages ? 'animate-spin' : ''}`} />
                 {isGeneratingImages ? 'Đang tạo ảnh...' : `Xác Nhận & Tạo ${variantsCount} Ảnh`}
@@ -1277,9 +1327,10 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
 
             {activeStep === 3 && (
               <button
+                type="button"
                 onClick={handleApplyToPost}
                 disabled={!selectedVariantUrl || (requiresPackagingCheck && !packagingVerified)}
-                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold flex items-center gap-2 shadow-lg shadow-emerald-600/30 transition disabled:opacity-50"
+                className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm shadow-emerald-600/20 transition cursor-pointer disabled:opacity-50"
               >
                 <Check className="w-4 h-4" />
                 Sử dụng ảnh này cho bài viết
@@ -1290,4 +1341,6 @@ export default function AiImageStudioModal({ isOpen, onClose, post, campaign, on
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }

@@ -14,7 +14,7 @@ import {
   Edit3,
 } from 'lucide-react';
 
-import { publishPostNow, publishPostApi, updatePostApi } from '../api';
+import { publishPostNow, updatePostApi } from '../api';
 
 function getInitialMonthKey(posts = []) {
   for (const p of posts) {
@@ -42,6 +42,9 @@ export default function CalendarReview({ posts = [], setPosts, currentCampaign =
   const [monthKey, setMonthKey] = useState(() => getInitialMonthKey(posts));
   const [selectedPostId, setSelectedPostId] = useState(null);
   const [publishedPosts, setPublishedPosts] = useState({});
+  const [publishTarget, setPublishTarget] = useState('auto');
+  const [publishError, setPublishError] = useState('');
+  const [isPublishingId, setIsPublishingId] = useState(null);
 
   const allPosts = Array.isArray(posts) ? posts : [];
 
@@ -86,17 +89,22 @@ export default function CalendarReview({ posts = [], setPosts, currentCampaign =
   }, [monthKey, monthPosts]);
 
   const handlePublishNow = async (id) => {
-    const res = await publishPostNow(id);
-    const postUrl = res?.post_url || '';
-    if (!res) {
-      await publishPostApi(id);
+    setPublishError('');
+    setIsPublishingId(id);
+    const res = await publishPostNow(id, publishTarget === 'auto' ? null : publishTarget);
+    setIsPublishingId(null);
+    if (!res || res.error || res.success === false) {
+      setPublishError(res?.detail || res?.error || 'Xuất bản thất bại. Hãy chắc chắn bài viết đã được Duyệt (Approved).');
+      return;
     }
+    const postUrl = res?.post_url || '';
     setPublishedPosts(prev => ({
       ...prev,
       [id]: {
         published_at: new Date().toLocaleTimeString(),
         post_url: postUrl,
-        simulated: res?.simulated ?? true,
+        platform: res?.platform || publishTarget,
+        simulated: Boolean(res?.simulated),
       },
     }));
     if (setPosts) {
@@ -105,9 +113,9 @@ export default function CalendarReview({ posts = [], setPosts, currentCampaign =
   };
 
   const handleApprove = async (id) => {
-    await updatePostApi(id, { status: 'Approved' });
-    if (setPosts) {
-      setPosts(prev => prev.map(p => p.id === id ? { ...p, status: 'Approved' } : p));
+    const res = await updatePostApi(id, { status: 'Approved' });
+    if (res && res.success !== false && !res.error && setPosts) {
+      setPosts(prev => prev.map(p => Number(p.id) === Number(id) ? { ...p, status: 'Approved' } : p));
     }
   };
 
@@ -124,82 +132,83 @@ export default function CalendarReview({ posts = [], setPosts, currentCampaign =
 
   return (
     <div className="space-y-5">
-      {/* HEADER CONTROL BAR */}
-      <div className="bg-white p-3.5 rounded-2xl border border-slate-200/90 shadow-2xs flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4">
-        <div className="flex items-center gap-3 flex-wrap">
-          <div className="flex items-center bg-[#F2F3FF] p-1 rounded-lg">
-            <button
-              onClick={() => setViewMode('calendar')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer ${
-                viewMode === 'calendar' ? 'bg-white text-[#3525CD] shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <CalendarIcon className="w-3.5 h-3.5" />
-              <span>Lịch tháng</span>
-            </button>
-            <button
-              onClick={() => setViewMode('list')}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition cursor-pointer ${
-                viewMode === 'list' ? 'bg-white text-[#3525CD] shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <Filter className="w-3.5 h-3.5" />
-              <span>Timeline / Danh sách</span>
-            </button>
-          </div>
-
-          {/* Dynamic Month Navigation & Real Post Count */}
-          <div className="flex items-center gap-2 bg-[#F2F3FF] px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-800">
-            <button
-              type="button"
-              onClick={() => setMonthKey(m => shiftMonth(m, -1))}
-              className="text-slate-500 hover:text-slate-800 cursor-pointer"
-              title="Tháng trước"
-            >
-              <ChevronLeft className="w-3.5 h-3.5" />
-            </button>
-            <span>{formatMonthVi(monthKey)}</span>
-            <button
-              type="button"
-              onClick={() => setMonthKey(m => shiftMonth(m, 1))}
-              className="text-slate-500 hover:text-slate-800 cursor-pointer"
-              title="Tháng sau"
-            >
-              <ChevronRight className="w-3.5 h-3.5" />
-            </button>
-            <span className="text-[#3525CD] font-mono font-bold pl-1.5 border-l border-slate-300">
-              {monthPosts.length} BÀI ĐĂNG
-            </span>
-          </div>
-        </div>
-
-        {/* Channel Filter & Export */}
-        <div className="flex items-center gap-3 flex-wrap w-full lg:w-auto justify-between lg:justify-end">
-          <div className="flex items-center gap-1">
-            <span className="text-[10px] font-mono font-bold text-slate-400 uppercase mr-1">KÊNH:</span>
-            {['all', 'tiktok', 'facebook', 'instagram', 'youtube'].map(ch => (
+      {/* HEADER CONTROL BANNER */}
+      <div className="swatch-header-banner">
+        <div className="h-[4px] bg-[#1D4ED8]" aria-hidden="true" />
+        <div className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="flex items-center bg-[#EBF2FF] p-1 rounded-[10px] border border-[#CFE0FF]">
               <button
-                key={ch}
-                onClick={() => setChannelFilter(ch)}
-                className={`px-2.5 py-1 rounded-full text-xs font-semibold capitalize transition cursor-pointer ${
-                  channelFilter === ch
-                    ? 'bg-[#4F46E5] text-white shadow-xs'
-                    : 'bg-[#F2F3FF] text-slate-600 hover:bg-slate-200'
-                }`}
+                onClick={() => setViewMode('calendar')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] text-xs font-bold whitespace-nowrap transition cursor-pointer ${viewMode === 'calendar' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A]'
+                  }`}
               >
-                {ch === 'all' ? 'Tất cả' : ch}
+                <CalendarIcon className="w-3.5 h-3.5" />
+                <span>Lịch tháng</span>
               </button>
-            ))}
+              <button
+                onClick={() => setViewMode('list')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-[8px] text-xs font-bold whitespace-nowrap transition cursor-pointer ${viewMode === 'list' ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A]'
+                  }`}
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span>Timeline / Danh sách</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 bg-[#F5F8F6] border border-[#CFD9D3] px-2.5 py-1.5 rounded-[8px] text-xs font-bold text-[#12241F]">
+              <button
+                type="button"
+                onClick={() => setMonthKey(m => shiftMonth(m, -1))}
+                className="text-[#4D645C] hover:text-[#12241F] cursor-pointer p-0.5 rounded hover:bg-[#E4EBE7]"
+                title="Tháng trước"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="min-w-[100px] text-center whitespace-nowrap">{formatMonthVi(monthKey)}</span>
+              <button
+                type="button"
+                onClick={() => setMonthKey(m => shiftMonth(m, 1))}
+                className="text-[#4D645C] hover:text-[#12241F] cursor-pointer p-0.5 rounded hover:bg-[#E4EBE7]"
+                title="Tháng sau"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <span className="swatch-code-forest ml-1">
+                {monthPosts.length} BÀI ĐĂNG
+              </span>
+            </div>
           </div>
 
           <button
             onClick={handleExportCsv}
             disabled={monthPosts.length === 0}
-            className="inline-flex items-center gap-1.5 bg-[#006C49] hover:bg-[#005236] disabled:opacity-40 text-white px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-xs transition cursor-pointer"
+            className="inline-flex items-center gap-1.5 bg-[#0D7A5F] hover:bg-[#095C47] disabled:opacity-40 text-white px-3.5 py-2 rounded-[8px] font-bold text-xs whitespace-nowrap shadow-xs transition cursor-pointer"
           >
             <FileSpreadsheet className="w-3.5 h-3.5" />
             <span>Xuất CSV Lịch ({monthPosts.length})</span>
           </button>
+        </div>
+
+        <div className="px-5 py-2 bg-[#F7F9F8] border-t border-[#E3EAE6] flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <span className="text-[10px] font-mono font-bold text-[#546A61] uppercase mr-1">KÊNH:</span>
+            {['all', 'tiktok', 'facebook', 'instagram', 'youtube'].map(ch => (
+              <button
+                key={ch}
+                onClick={() => setChannelFilter(ch)}
+                className={`px-2.5 py-1 rounded-[6px] text-xs font-bold capitalize transition cursor-pointer border ${channelFilter === ch
+                  ? 'bg-[#C43E1F] text-white border-[#C43E1F]'
+                  : 'bg-white text-[#3B5048] border-[#D3DCD7] hover:border-[#14332B] hover:text-[#12241F]'
+                  }`}
+              >
+                {ch === 'all' ? 'Tất cả' : ch}
+              </button>
+            ))}
+          </div>
+          <span className="text-[10.5px] font-mono text-[#546A61]">
+            Chiến dịch: <strong className="text-[#14332B]">{currentCampaign?.name || 'Tất cả'}</strong>
+          </span>
         </div>
       </div>
 
@@ -207,235 +216,271 @@ export default function CalendarReview({ posts = [], setPosts, currentCampaign =
       {viewMode === 'calendar' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           {/* Left 8 Cols: Dynamic Month Grid */}
-          <div className="lg:col-span-8 bg-white rounded-2xl border border-slate-200/90 p-5 shadow-2xs space-y-4">
-            <div className="flex items-center justify-between pb-3 border-b border-slate-100 flex-wrap gap-2">
-              <div className="flex items-center gap-2">
-                <h3 className="font-bold text-sm text-slate-900">
-                  Kế hoạch phát hành đa kênh — {currentCampaign?.name || 'Tất cả chiến dịch'}
-                </h3>
-                <span className="text-[10px] font-mono bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded font-bold border border-indigo-200">
-                  DB Live
-                </span>
-              </div>
-
-              <div className="flex items-center gap-3 text-xs font-mono">
-                <span className="flex items-center gap-1.5 text-slate-600">
-                  <span className="w-2 h-2 rounded-full bg-[#006C49]" />
-                  Approved ({approvedCount})
-                </span>
-                <span className="flex items-center gap-1.5 text-slate-600">
-                  <span className="w-2 h-2 rounded-full bg-[#BA1A1A]" />
-                  Pending Review ({pendingCount})
-                </span>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-7 gap-1.5 text-center font-mono text-[11px] font-bold text-slate-500 py-1 bg-[#F2F3FF] rounded-lg">
-              <div>T2</div><div>T3</div><div>T4</div><div>T5</div><div>T6</div>
-              <div className="text-[#3525CD]">T7</div>
-              <div className="text-[#3525CD]">CN</div>
-            </div>
-
-            {allPosts.length === 0 ? (
-              <div className="py-12 text-center bg-slate-50 rounded-xl border border-dashed border-slate-200 text-xs text-slate-500 space-y-1">
-                <div className="font-bold text-slate-700">Chưa có bài viết nào trong CSDL</div>
-                <div>Hãy chạy AI Pipeline trong AI Studio hoặc Campaign Builder để tạo lịch đăng thật.</div>
-              </div>
-            ) : (
-              <div className="grid grid-cols-7 gap-1.5">
-                {calendarDays.map(cell => {
-                  if (cell.blank) {
-                    return <div key={cell.key} className="bg-slate-50/40 rounded-xl min-h-[104px]" />;
-                  }
-                  const dayPosts = cell.posts;
-                  return (
-                    <div
-                      key={cell.key}
-                      className={`rounded-xl p-1.5 min-h-[104px] flex flex-col gap-1 border ${
-                        dayPosts.length > 0 ? 'bg-white border-slate-200' : 'bg-[#F2F3FF]/30 border-transparent'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between px-0.5">
-                        <span className="font-mono text-[11px] font-bold text-slate-700">{cell.day}</span>
-                        {dayPosts.length > 0 && (
-                          <span className="text-[9px] font-mono font-bold text-indigo-600">{dayPosts.length} bài</span>
-                        )}
-                      </div>
-                      {dayPosts.slice(0, 2).map(dp => {
-                        const isSel = selectedPost?.id === dp.id;
-                        const isApp = dp.status === 'Approved' || dp.status === 'Published';
-                        return (
-                          <div
-                            key={dp.id}
-                            onClick={() => setSelectedPostId(dp.id)}
-                            className={`p-1.5 rounded-lg border text-[10px] cursor-pointer transition space-y-0.5 ${
-                              isSel ? 'bg-indigo-50 border-indigo-500 ring-1 ring-indigo-300' : 'bg-slate-50 border-slate-200 hover:border-indigo-300'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="font-mono font-bold text-[9px] text-indigo-800 truncate">{dp.channel}</span>
-                              {isApp ? <CheckCircle className="w-2.5 h-2.5 text-emerald-600 shrink-0" /> : <Clock className="w-2.5 h-2.5 text-amber-500 shrink-0" />}
-                            </div>
-                            <div className="font-semibold text-slate-900 line-clamp-2 leading-tight">{dp.title}</div>
-                          </div>
-                        );
-                      })}
-                      {dayPosts.length > 2 && (
-                        <div className="text-[9px] font-mono text-slate-400 text-center">+{dayPosts.length - 2} khác</div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Right 4 Cols: Selected Post Inspector */}
-          <div className="lg:col-span-4 bg-white rounded-2xl border border-slate-200/90 p-5 shadow-2xs space-y-4">
-            {!selectedPost ? (
-              <div className="py-10 text-center text-xs text-slate-400">
-                Chưa chọn bài viết nào (hoặc danh sách đang trống).
-              </div>
-            ) : (
-              <>
-                <div className="flex items-center justify-between pb-2 border-b border-slate-100">
-                  <h4 className="font-bold text-sm text-slate-900">Chi tiết bài đăng #{selectedPost.id}</h4>
-                  <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full ${
-                    selectedPost.status === 'Approved' || selectedPost.status === 'Published'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-amber-100 text-amber-800'
-                  }`}>
-                    ● {selectedPost.status}
+          <div className="lg:col-span-8 swatch-sheet">
+            <div className="h-[4px] bg-gradient-to-r from-[#5B7CFA] via-[#A78BFA] to-[#34D399]" aria-hidden="true" />
+            <div className="p-5 space-y-4">
+              <div className="flex items-center justify-between pb-3 border-b border-[#E3EAE6] flex-wrap gap-2">
+                <div className="flex items-center gap-2.5">
+                  <h3 className="font-extrabold text-[15px] text-[#12241F]">
+                    Kế hoạch phát hành đa kênh — {currentCampaign?.name || 'Tất cả chiến dịch'}
+                  </h3>
+                  <span className="swatch-code-emerald">
+                    DB Live
                   </span>
                 </div>
 
-                {selectedPost.media_url ? (
-                  <div className="rounded-xl overflow-hidden aspect-video bg-slate-100 relative">
-                    <img src={selectedPost.media_url} alt="Post preview" className="w-full h-full object-cover" />
-                    <span className="absolute bottom-2 left-2 bg-slate-900/80 text-white text-[10px] font-mono px-2 py-0.5 rounded">
-                      {selectedPost.channel} • {selectedPost.scheduled_date || 'Chưa hẹn'}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="rounded-xl bg-slate-50 border border-dashed border-slate-200 py-6 text-center text-[11px] text-slate-400">
-                    {selectedPost.channel} • {selectedPost.scheduled_date || 'Chưa lên lịch ngày'} (Chưa gắn ảnh/video)
-                  </div>
-                )}
-
-                <div className="space-y-1.5 text-xs">
-                  <div className="font-mono text-[10px] text-slate-400">{selectedPost.scheduled_date || 'Chưa rõ ngày'}</div>
-                  <h4 className="font-bold text-slate-900 text-sm leading-snug">{selectedPost.title}</h4>
-                  <p className="text-slate-600 line-clamp-3 leading-relaxed text-[11px] pt-1">{selectedPost.content || selectedPost.copy}</p>
+                <div className="flex items-center gap-4 text-xs font-mono">
+                  <span className="flex items-center gap-1.5 text-[#273C34] font-semibold">
+                    <span className="w-2.5 h-2.5 rounded-[2px] bg-[#0D7A5F]" />
+                    Approved ({approvedCount})
+                  </span>
+                  <span className="flex items-center gap-1.5 text-[#273C34] font-semibold">
+                    <span className="w-2.5 h-2.5 rounded-[2px] bg-[#D99B26]" />
+                    Pending Review ({pendingCount})
+                  </span>
                 </div>
+              </div>
 
-                <div className="p-3 rounded-xl bg-[#F2F3FF] flex items-center justify-between text-xs">
-                  <div>
-                    <span className="text-slate-500 text-[10px] font-mono block">Điểm tuân thủ quy chế</span>
-                    <span className="text-xl font-bold font-mono text-slate-900">
-                      {selectedPost.compliance_score != null ? (
-                        <>{selectedPost.compliance_score}<span className="text-xs text-slate-400">/100</span></>
-                      ) : (
-                        <span className="text-xs font-semibold text-slate-500">Chưa có dữ liệu kiểm duyệt</span>
-                      )}
-                    </span>
-                  </div>
-                  {selectedPost.compliance_score != null && (
-                    <span className={`px-2 py-1 rounded-lg text-xs font-bold font-mono ${
-                      selectedPost.compliance_score >= 90 ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
-                    }`}>
-                      {selectedPost.compliance_score >= 90 ? 'Brand Safe' : 'Cần chú ý'}
-                    </span>
-                  )}
+              <div className="grid grid-cols-7 gap-1.5 text-center font-mono text-[11px] font-bold py-2 bg-gradient-to-r from-[#DBEAFE] via-[#EDE9FE] to-[#D1FAE5] text-[#1E293B] border border-[#CBD5E1] rounded-[8px]">
+                <div>T2</div><div>T3</div><div>T4</div><div>T5</div><div>T6</div>
+                <div className="text-[#C9401F]">T7</div>
+                <div className="text-[#C9401F]">CN</div>
+              </div>
+
+              {allPosts.length === 0 ? (
+                <div className="py-12 text-center bg-[#F5F8F6] rounded-[9px] border border-dashed border-[#C6D2CC] text-xs text-[#4D645C] space-y-1">
+                  <div className="font-bold text-[#12241F]">Chưa có bài viết nào trong CSDL</div>
+                  <div>Hãy chạy AI Pipeline trong AI Studio hoặc Campaign Builder để tạo lịch đăng thật.</div>
                 </div>
-
-                <div className="space-y-2 pt-2 border-t border-slate-100">
-                  {publishedPosts[selectedPost.id] ? (
-                    <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs space-y-1 text-emerald-800 font-medium">
-                      <div className="flex items-center gap-1.5 font-bold">
-                        <CheckCircle className="w-4 h-4 text-emerald-600" />
-                        <span>Đã phát sóng lúc {publishedPosts[selectedPost.id].published_at}</span>
-                        {publishedPosts[selectedPost.id].simulated && (
-                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px]">Mô phỏng</span>
+              ) : (
+                <div className="grid grid-cols-7 gap-1.5">
+                  {calendarDays.map(cell => {
+                    if (cell.blank) {
+                      return <div key={cell.key} className="bg-[#EEF2EF]/50 rounded-[8px] min-h-[104px]" />;
+                    }
+                    const dayPosts = cell.posts;
+                    return (
+                      <div
+                        key={cell.key}
+                        className={`rounded-[8px] p-1.5 min-h-[104px] flex flex-col gap-1 border transition ${dayPosts.length > 0 ? 'bg-white border-[#CBD5CF]' : 'bg-[#F5F8F6] border-[#E5ECE8]'
+                          }`}
+                      >
+                        <div className="flex items-center justify-between px-0.5">
+                          <span className="font-mono text-[11px] font-bold text-[#273C34]">{cell.day}</span>
+                          {dayPosts.length > 0 && (
+                            <span className="text-[9px] font-mono font-bold text-[#C43E1F]">{dayPosts.length} bài</span>
+                          )}
+                        </div>
+                        {dayPosts.slice(0, 2).map(dp => {
+                          const isSel = selectedPost?.id === dp.id;
+                          const isApp = dp.status === 'Approved' || dp.status === 'Published';
+                          return (
+                            <div
+                              key={dp.id}
+                              onClick={() => setSelectedPostId(dp.id)}
+                              style={{ borderTopWidth: '2.5px', borderTopColor: isSel ? '#D94826' : isApp ? '#0D7A5F' : '#D99B26' }}
+                              className={`p-1.5 rounded-[6px] border text-[10px] cursor-pointer transition space-y-0.5 ${isSel
+                                ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white border-[#4361EE] shadow-xs'
+                                : 'bg-[#F4F7FF] text-[#1E293B] border-[#D7E3F7] hover:bg-white hover:border-[#5B7CFA]'
+                                }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className={`font-mono font-bold text-[8.5px] uppercase truncate ${isSel ? 'text-[#A6CEC1]' : 'text-[#3B5048]'}`}>{dp.channel}</span>
+                                {isApp
+                                  ? <CheckCircle className={`w-2.5 h-2.5 shrink-0 ${isSel ? 'text-[#6EE7B7]' : 'text-[#0D7A5F]'}`} />
+                                  : <Clock className={`w-2.5 h-2.5 shrink-0 ${isSel ? 'text-[#FCD34D]' : 'text-[#B45309]'}`} />}
+                              </div>
+                              <div className={`font-semibold line-clamp-2 leading-tight ${isSel ? 'text-white' : 'text-[#12241F]'}`}>{dp.title}</div>
+                            </div>
+                          );
+                        })}
+                        {dayPosts.length > 2 && (
+                          <div className="text-[9px] font-mono text-[#546A61] text-center font-semibold">+{dayPosts.length - 2} khác</div>
                         )}
                       </div>
-                      {publishedPosts[selectedPost.id].post_url && (
-                        <a href={publishedPosts[selectedPost.id].post_url} target="_blank" rel="noreferrer" className="text-indigo-600 hover:underline flex items-center gap-1 text-[11px]">
-                          <ExternalLink className="w-3 h-3" /> Xem liên kết bài đăng
-                        </a>
-                      )}
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right 4 Cols: Selected Post Inspector */}
+          <div className="lg:col-span-4 swatch-sheet">
+            <div className="h-[4px] bg-[#D94826]" aria-hidden="true" />
+            <div className="p-5 space-y-4">
+              {!selectedPost ? (
+                <div className="py-10 text-center text-xs text-[#546A61]">
+                  Chưa chọn bài viết nào (hoặc danh sách đang trống).
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center justify-between pb-3 border-b border-[#E3EAE6]">
+                    <h4 className="font-extrabold text-[15px] text-[#12241F]">Chi tiết bài đăng #{selectedPost.id}</h4>
+                    <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-[5px] border ${selectedPost.status === 'Approved' || selectedPost.status === 'Published'
+                      ? 'bg-[#EAF5F0] text-[#095C47] border-[#B9DFD0]'
+                      : 'bg-[#FEF5E6] text-[#8A3F06] border-[#F2D09B]'
+                      }`}>
+                      {selectedPost.status}
+                    </span>
+                  </div>
+
+                  {selectedPost.media_url ? (
+                    <div className="rounded-[9px] overflow-hidden aspect-video bg-[#EBF0ED] border border-[#D3DCD7] relative">
+                      <img src={selectedPost.media_url} alt="Post preview" className="w-full h-full object-cover" />
+                      <span className="absolute bottom-2 left-2 bg-white/90 text-[#0F172A] border border-[#CBD5E1] text-[10px] font-mono font-semibold px-2 py-0.5 rounded-[5px] shadow-xs">
+                        {selectedPost.channel} • {selectedPost.scheduled_date || 'Chưa hẹn'}
+                      </span>
                     </div>
                   ) : (
-                    <>
-                      <button
-                        onClick={() => handlePublishNow(selectedPost.id)}
-                        className="w-full py-2.5 px-4 rounded-xl bg-[#059669] hover:bg-[#047857] text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition cursor-pointer"
-                      >
-                        <Send className="w-3.5 h-3.5" />
-                        <span>⚡ Phát sóng tức thì (Publish Now)</span>
-                      </button>
-
-                      <div className="grid grid-cols-2 gap-2 text-xs">
-                        <button
-                          onClick={() => handleApprove(selectedPost.id)}
-                          className="py-2 px-3 rounded-xl border border-slate-200 hover:bg-slate-50 font-bold text-slate-700 flex items-center justify-center gap-1 transition cursor-pointer"
-                        >
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>Duyệt bài</span>
-                        </button>
-                        <button
-                          onClick={onNavigateToStudio}
-                          className="py-2 px-3 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-[#3525CD] font-bold flex items-center justify-center gap-1 transition border border-indigo-200 cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          <span>Mở Studio</span>
-                        </button>
-                      </div>
-                    </>
+                    <div className="rounded-[9px] bg-[#F5F8F6] border border-dashed border-[#C6D2CC] py-6 text-center text-[11px] text-[#546A61] font-mono">
+                      {selectedPost.channel} • {selectedPost.scheduled_date || 'Chưa lên lịch ngày'} (Chưa gắn ảnh/video)
+                    </div>
                   )}
-                </div>
-              </>
-            )}
+
+                  <div className="space-y-1.5 text-xs">
+                    <div className="font-mono text-[10px] font-semibold text-[#546A61]">{selectedPost.scheduled_date || 'Chưa rõ ngày'}</div>
+                    <h4 className="font-extrabold text-[#12241F] text-[14.5px] leading-snug">{selectedPost.title}</h4>
+                    <p className="text-[#3B5048] line-clamp-3 leading-relaxed text-[12px] pt-1">{selectedPost.content || selectedPost.copy}</p>
+                  </div>
+
+                  <div className="p-3.5 rounded-[9px] bg-[#F5F8F6] border border-[#D3DCD7] flex items-end justify-between text-xs">
+                    <div>
+                      <span className="text-[#546A61] text-[10px] font-mono font-bold uppercase block">Điểm tuân thủ quy chế</span>
+                      <div className="swatch-kpi-value text-[34px] text-[#0D7A5F] mt-1">
+                        {selectedPost.compliance_score != null ? (
+                          <>{selectedPost.compliance_score}<span className="text-xs font-bold text-[#546A61] ml-0.5">/100</span></>
+                        ) : (
+                          <span className="text-xs font-semibold text-[#546A61]">Chưa có dữ liệu kiểm duyệt</span>
+                        )}
+                      </div>
+                    </div>
+                    {selectedPost.compliance_score != null && (
+                      <span className={`px-2 py-1 rounded-[5px] text-[10.5px] font-bold font-mono border ${selectedPost.compliance_score >= 90
+                        ? 'bg-[#EAF5F0] text-[#095C47] border-[#B9DFD0]'
+                        : 'bg-[#FEF5E6] text-[#8A3F06] border-[#F2D09B]'
+                        }`}>
+                        {selectedPost.compliance_score >= 90 ? 'Brand Safe' : 'Cần chú ý'}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-2.5 pt-3 border-t border-dashed border-[#CFD9D3]">
+                    {publishError && (
+                      <div className="p-2.5 bg-[#FDF0F3] border border-[#F5C2CE] rounded-[8px] text-[11px] text-[#9F1239] font-semibold flex items-start gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{publishError}</span>
+                      </div>
+                    )}
+                    {publishedPosts[selectedPost.id] ? (
+                      <div className="p-3 bg-[#EAF5F0] border border-[#B9DFD0] rounded-[8px] text-xs space-y-1 text-[#095C47] font-medium">
+                        <div className="flex items-center gap-1.5 font-bold flex-wrap">
+                          <CheckCircle className="w-4 h-4 text-[#0D7A5F]" />
+                          <span>Đã phát sóng ({publishedPosts[selectedPost.id].platform}) lúc {publishedPosts[selectedPost.id].published_at}</span>
+                          {publishedPosts[selectedPost.id].simulated && (
+                            <span className="px-1.5 py-0.5 rounded bg-[#FEF5E6] text-[#8A3F06] text-[10px] font-mono">Mô phỏng</span>
+                          )}
+                        </div>
+                        {publishedPosts[selectedPost.id].post_url && (
+                          <a href={publishedPosts[selectedPost.id].post_url} target="_blank" rel="noreferrer" className="text-[#14332B] font-bold hover:underline flex items-center gap-1 text-[11px]">
+                            <ExternalLink className="w-3 h-3" /> Xem liên kết bài đăng
+                          </a>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        <select
+                          value={publishTarget}
+                          onChange={(e) => setPublishTarget(e.target.value)}
+                          className="w-full px-2.5 py-2 rounded-[8px] border border-[#CFD9D3] bg-[#F5F8F6] text-xs font-semibold text-[#12241F]"
+                          title="Chọn nền tảng đích xuất bản"
+                        >
+                          <option value="auto">Tự động theo kênh bài ({selectedPost.channel || 'Facebook'})</option>
+                          <option value="facebook_page">Facebook Fanpage (Ảnh / Bài viết)</option>
+                          <option value="facebook_reels">Facebook Reels (Video 9:16)</option>
+                          <option value="youtube_shorts">YouTube Shorts (Video)</option>
+                          <option value="aura_web">Website AuraAI (Trang Web công khai trực tiếp)</option>
+                          <option value="wordpress">Website WordPress (REST API)</option>
+                          <option value="webhook">Custom Website / Webhook (n8n / Make / CMS)</option>
+                        </select>
+                        <button
+                          onClick={() => handlePublishNow(selectedPost.id)}
+                          disabled={isPublishingId === selectedPost.id}
+                          className="swatch-btn-coral w-full py-2.5 px-4 disabled:opacity-50 text-xs flex items-center justify-center gap-2 cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>{isPublishingId === selectedPost.id ? 'Đang xuất bản...' : 'Phát sóng tức thì (Publish Now)'}</span>
+                        </button>
+
+                        <div className="grid grid-cols-2 gap-2 text-xs">
+                          <button
+                            onClick={() => handleApprove(selectedPost.id)}
+                            className="py-2 px-3 rounded-[8px] border border-[#CFD9D3] bg-white hover:bg-[#EAF5F0] hover:border-[#0D7A5F] font-bold text-[#12241F] flex items-center justify-center gap-1.5 transition cursor-pointer"
+                          >
+                            <Check className="w-3.5 h-3.5 text-[#0D7A5F]" />
+                            <span>Duyệt bài</span>
+                          </button>
+                          <button
+                            onClick={onNavigateToStudio}
+                            className="py-2 px-3 rounded-[8px] bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white font-bold flex items-center justify-center gap-1.5 transition cursor-pointer shadow-xs"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                            <span>Mở Studio</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           </div>
         </div>
       ) : (
         /* VIEW MODE 2: TIMELINE / LIST VIEW */
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {filteredPosts.length === 0 ? (
-            <div className="md:col-span-2 py-12 text-center bg-white rounded-2xl border border-dashed border-slate-200 text-xs text-slate-500">
+            <div className="md:col-span-2 py-12 text-center bg-white rounded-[10px] border border-dashed border-[#C6D2CC] text-xs text-[#4D645C]">
               Chưa có bài viết nào khớp với bộ lọc hiện tại.
             </div>
-          ) : filteredPosts.map(post => (
-            <div key={post.id} className="bg-white rounded-2xl border border-slate-200/90 shadow-2xs p-5 flex flex-col justify-between space-y-3">
-              <div className="space-y-2">
-                <div className="flex items-center justify-between text-xs font-mono">
-                  <div className="flex items-center gap-2">
-                    <span className="bg-indigo-50 text-indigo-700 font-bold px-2 py-0.5 rounded text-[10px]">{post.stage}</span>
-                    <span className="text-slate-400 font-medium">#{post.channel}</span>
+          ) : filteredPosts.map(post => {
+            const isApp = post.status === 'Approved' || post.status === 'Published';
+            return (
+              <div key={post.id} className="swatch-sheet swatch-sheet-hover flex flex-col justify-between">
+                <div>
+                  <div className="h-[4px] w-full" style={{ backgroundColor: isApp ? '#0D7A5F' : '#D99B26' }} aria-hidden="true" />
+                  <div className="p-5 space-y-2.5">
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <div className="flex items-center gap-2">
+                        <span className="swatch-code-forest text-[10px]">{post.stage || 'POST'}</span>
+                        <span className="text-[#4D645C] font-semibold">#{post.channel}</span>
+                      </div>
+                      <span className="text-[#3B5048] font-bold">{post.scheduled_date || 'Chưa lên lịch'}</span>
+                    </div>
+                    <div className="flex gap-3 items-start">
+                      {post.media_url && (
+                        <img src={post.media_url} alt="Thumbnail" className="w-16 h-16 rounded-[8px] object-cover shrink-0 border border-[#D3DCD7]" />
+                      )}
+                      <div className="min-w-0">
+                        <h4 className="font-extrabold text-sm text-[#12241F] leading-snug">{post.title}</h4>
+                        <p className="text-xs text-[#4D645C] line-clamp-2 mt-1 leading-relaxed">{post.content || post.copy}</p>
+                      </div>
+                    </div>
                   </div>
-                  <span className="text-slate-500 font-semibold">{post.scheduled_date || 'Chưa lên lịch'}</span>
                 </div>
-                <div className="flex gap-3 items-start">
-                  {post.media_url && (
-                    <img src={post.media_url} alt="Thumbnail" className="w-16 h-16 rounded-xl object-cover shrink-0 border border-slate-200" />
-                  )}
-                  <div>
-                    <h4 className="font-bold text-sm text-slate-900 leading-snug">{post.title}</h4>
-                    <p className="text-xs text-slate-500 line-clamp-2 mt-1">{post.content || post.copy}</p>
+                <div className="px-5 py-3 bg-[#F7F9F8] border-t border-dashed border-[#CFD9D3] flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-1.5 font-mono">
+                    <span className="text-[#546A61]">Compliance:</span>
+                    <span className="font-extrabold text-[#0D7A5F]">{post.compliance_score != null ? `${post.compliance_score}/100` : 'Chưa chấm'}</span>
+                  </div>
+                  <div className="flex items-center gap-2.5">
+                    <button onClick={onNavigateToStudio} className="text-xs font-bold text-[#14332B] hover:text-[#C43E1F] hover:underline cursor-pointer">Mở Studio</button>
+                    <button onClick={() => handlePublishNow(post.id)} className="swatch-btn-coral text-xs px-3 py-1.5 cursor-pointer">Đăng ngay</button>
                   </div>
                 </div>
               </div>
-              <div className="pt-2 border-t border-slate-100 flex items-center justify-between text-xs">
-                <div className="flex items-center gap-1.5 font-mono">
-                  <span className="text-slate-400">Compliance:</span>
-                  <span className="font-bold text-emerald-600">{post.compliance_score != null ? `${post.compliance_score}/100` : 'Chưa chấm'}</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button onClick={onNavigateToStudio} className="text-xs font-bold text-indigo-600 hover:underline cursor-pointer">Mở Studio</button>
-                  <button onClick={() => handlePublishNow(post.id)} className="bg-[#4F46E5] hover:bg-[#4338CA] text-white font-bold text-xs px-3 py-1.5 rounded-lg shadow-xs cursor-pointer">⚡ Đăng ngay</button>
-                </div>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

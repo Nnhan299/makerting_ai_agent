@@ -88,12 +88,12 @@ function SimpleTrendChart({ series = [], periodComparison = null }) {
           <AreaChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
             <defs>
               <linearGradient id="revGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor="#10b981" stopOpacity={0.35} />
-                <stop offset="95%" stopColor="#10b981" stopOpacity={0.03} />
+                <stop offset="5%" stopColor="#0d7a5f" stopOpacity={0.32} />
+                <stop offset="95%" stopColor="#0d7a5f" stopOpacity={0.03} />
               </linearGradient>
               <linearGradient id="spendGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="5%" stopColor="#f59e0b" stopOpacity={0.35} />
-                <stop offset="95%" stopColor="#f59e0b" stopOpacity={0.03} />
+                <stop offset="5%" stopColor="#d94826" stopOpacity={0.28} />
+                <stop offset="95%" stopColor="#d94826" stopOpacity={0.03} />
               </linearGradient>
             </defs>
             <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
@@ -105,8 +105,8 @@ function SimpleTrendChart({ series = [], periodComparison = null }) {
               contentStyle={{ fontSize: '11px', borderRadius: '10px', borderColor: '#cbd5e1' }}
             />
             <Legend wrapperStyle={{ fontSize: '11px' }} />
-            <Area type="monotone" dataKey="revenue" name="Doanh thu" stroke="#10b981" strokeWidth={2} fill="url(#revGrad)" />
-            <Area type="monotone" dataKey="spend" name="Chi phí" stroke="#f59e0b" strokeWidth={2} fill="url(#spendGrad)" />
+            <Area type="monotone" dataKey="revenue" name="Doanh thu" stroke="#0d7a5f" strokeWidth={2.2} fill="url(#revGrad)" />
+            <Area type="monotone" dataKey="spend" name="Chi phí" stroke="#d94826" strokeWidth={2.2} fill="url(#spendGrad)" />
           </AreaChart>
         </ResponsiveContainer>
       </div>
@@ -136,8 +136,8 @@ function PlatformBarChart({ platforms = [] }) {
             formatter={(val, name) => [`${Number(val || 0).toLocaleString('vi-VN')} đ`, name]}
             contentStyle={{ fontSize: '11px', borderRadius: '10px', borderColor: '#cbd5e1' }}
           />
-          <Bar dataKey="spend" name="Chi phí" fill="#f59e0b" radius={[4, 4, 0, 0]} />
-          <Bar dataKey="revenue" name="Doanh thu" fill="#10b981" radius={[4, 4, 0, 0]} />
+          <Bar dataKey="spend" name="Chi phí" fill="#d94826" radius={[4, 4, 0, 0]} />
+          <Bar dataKey="revenue" name="Doanh thu" fill="#0d7a5f" radius={[4, 4, 0, 0]} />
         </BarChart>
       </ResponsiveContainer>
     </div>
@@ -295,14 +295,14 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
               type="button"
               onClick={() => loadAll(filters)}
               disabled={loading}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-900 text-white text-[11px] font-semibold cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white text-[11px] font-semibold cursor-pointer shadow-xs"
             >
               <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} /> Làm mới
             </button>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-8 gap-2 text-xs">
+        <div className="grid grid-cols-2 md:grid-cols-4 2xl:grid-cols-8 gap-2.5 text-xs">
           <input
             type="date"
             aria-label="Từ ngày"
@@ -358,28 +358,107 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
           </p>
         </div>
       ) : (
-        /* REAL KPI GRID (missing inputs render "Chưa có dữ liệu") */
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
-          {kpiCardOrder.map(({ key, icon }) => {
-            const k = kpis[key] || { label: key, available: false, formatted: 'Chưa có dữ liệu' };
-            return (
-              <div key={key} className="bg-white rounded-xl border border-slate-200 p-3.5 shadow-2xs flex flex-col justify-between" title={k.reason || k.basis || ''}>
-                <div className="flex items-center justify-between gap-1 mb-2">
-                  <span className="text-[11px] font-semibold text-slate-500 truncate">{k.label}</span>
-                  {icon}
-                </div>
-                {k.available ? (
-                  <div className="text-lg font-black text-slate-900 font-mono tracking-tight">{k.formatted}</div>
-                ) : (
-                  <div className="text-xs font-semibold text-slate-400 italic py-1">Chưa có dữ liệu</div>
-                )}
-                <div className="text-[10px] text-slate-400 mt-1 truncate">
-                  {k.available ? (k.basis || 'Dữ liệu DB thật') : (k.reason || 'Thiếu đầu vào')}
-                </div>
+        /* TWO-TIER KPI SWATCH HIERARCHY: 5 Hero Financial/Efficiency Tiles + 12 Balanced Secondary Tiles */
+        (() => {
+          const heroSpec = [
+            { key: 'revenue', span: 'xl:col-span-3', dark: true, band: '#0D7A5F', code: 'FIN-01' },
+            { key: 'spend', span: 'xl:col-span-3', dark: false, band: '#D94826', code: 'FIN-02' },
+            { key: 'roas', span: 'xl:col-span-2', dark: false, band: '#14332B', code: 'EFF-01' },
+            { key: 'ctr', span: 'xl:col-span-2', dark: false, band: '#1D4ED8', code: 'EFF-02' },
+            { key: 'cpa', span: 'xl:col-span-2', dark: false, band: '#D99B26', code: 'EFF-03' },
+          ];
+          const heroKeys = new Set(heroSpec.map(h => h.key));
+          const secondaryCards = kpiCardOrder.filter(item => !heroKeys.has(item.key));
+          const secColors = ['#14332B', '#0D7A5F', '#D94826', '#D99B26', '#1D4ED8', '#1D644F'];
+
+          return (
+            <div className="space-y-3.5">
+              {/* Tier 1: Display-scale financial & efficiency KPI swatch band */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-12 gap-3.5">
+                {heroSpec.map(h => {
+                  const meta = kpiCardOrder.find(x => x.key === h.key);
+                  const k = kpis[h.key] || { label: h.key, available: false, formatted: 'Chưa có dữ liệu' };
+                  const valStr = String(k.formatted || '');
+                  const heroSize = valStr.length >= 14
+                    ? 'text-[22px] 2xl:text-[26px]'
+                    : valStr.length >= 10
+                      ? 'text-[25px] 2xl:text-[29px]'
+                      : 'text-[32px]';
+                  return (
+                    <div
+                      key={h.key}
+                      title={k.reason || k.basis || ''}
+                      className={`${h.span} rounded-[12px] overflow-hidden border flex flex-col justify-between min-w-0 ${
+                        h.dark
+                          ? 'bg-gradient-to-br from-[#DBEAFE] via-[#E0E7FF] to-[#D1FAE5] border-[#BFDBFE] text-[#0F172A] shadow-[0_10px_24px_-8px_rgba(59,130,246,0.22),inset_0_1px_0_rgba(255,255,255,0.9)]'
+                          : 'bg-gradient-to-b from-[#FDFEFF] to-[#F4F8FF] border-[#D6E0F2] text-[#1E293B] shadow-[0_4px_14px_-4px_rgba(59,130,246,0.09),inset_0_1px_0_rgba(255,255,255,0.9)]'
+                      }`}
+                    >
+                      <div className="h-[4.5px] w-full" style={{ backgroundColor: h.band }} aria-hidden="true" />
+                      <div className="p-4 flex flex-col justify-between flex-1 gap-3 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className={`text-[10.5px] font-mono font-bold uppercase tracking-[0.04em] truncate ${h.dark ? 'text-[#3730A3]' : 'text-[#4D645C]'}`}>
+                            {k.label}
+                          </span>
+                          <span className={`text-[9.5px] font-mono font-bold px-1.5 py-0.5 rounded-[4px] shrink-0 ${
+                            h.dark ? 'bg-white/80 text-[#047857] border border-[#A7F3D0]' : 'bg-[#EEF2FF] text-[#3730A3]'
+                          }`}>
+                            {h.code}
+                          </span>
+                        </div>
+                        {k.available ? (
+                          <div className={`swatch-kpi-value ${heroSize} leading-none whitespace-nowrap truncate ${h.dark ? 'text-[#0F172A]' : h.key === 'roas' ? 'text-[#0D7A5F]' : 'text-[#12241F]'}`} title={valStr}>
+                            {valStr}
+                          </div>
+                        ) : (
+                          <div className={`text-xs font-semibold italic py-2 ${h.dark ? 'text-[#475569]' : 'text-[#4D645C]'}`}>
+                            Chưa có dữ liệu
+                          </div>
+                        )}
+                        <div className={`text-[10.5px] font-mono pt-2 border-t border-dashed flex items-center justify-between gap-2 ${
+                          h.dark ? 'border-[#CBD5E1] text-[#334155]' : 'border-[#D3DCD7] text-[#4D645C]'
+                        }`}>
+                          <span className="truncate">{k.available ? (k.basis || 'Dữ liệu DB thật') : (k.reason || 'Thiếu đầu vào')}</span>
+                          {!h.dark && <span className="shrink-0">{meta?.icon}</span>}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
-            );
-          })}
-        </div>
+
+              {/* Tier 2: Balanced 12-metric operational spec grid (2 exact rows of 6 on xl) */}
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-2.5">
+                {secondaryCards.map(({ key, icon }, idx) => {
+                  const k = kpis[key] || { label: key, available: false, formatted: 'Chưa có dữ liệu' };
+                  const valStr = String(k.formatted || '');
+                  const subSize = valStr.length >= 10 ? 'text-[15.5px]' : 'text-[19px]';
+                  return (
+                    <div key={key} className="swatch-sheet swatch-sheet-hover flex flex-col justify-between min-w-0" title={k.reason || k.basis || ''}>
+                      <div className="h-[3px] w-full" style={{ backgroundColor: secColors[idx % secColors.length] }} aria-hidden="true" />
+                      <div className="p-3 flex flex-col justify-between flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1 mb-1.5">
+                          <span className="text-[10px] font-mono font-bold text-[#4D645C] uppercase truncate">{k.label}</span>
+                          <span className="shrink-0 opacity-85">{icon}</span>
+                        </div>
+                        {k.available ? (
+                          <div className={`swatch-kpi-value ${subSize} text-[#12241F] leading-tight whitespace-nowrap truncate`} title={valStr}>
+                            {valStr}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] font-semibold text-[#4D645C] italic py-1">Chưa có dữ liệu</div>
+                        )}
+                        <div className="text-[9.5px] font-mono text-[#4D645C] mt-1.5 pt-1 border-t border-dashed border-[#DCE4DF] truncate">
+                          {k.available ? (k.basis || 'Dữ liệu DB thật') : (k.reason || 'Thiếu đầu vào')}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          );
+        })()
       )}
 
       {/* CSV IMPORT + TEMPLATE + SOURCE ATTRIBUTION */}
@@ -427,9 +506,8 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
         </form>
 
         {csvNotice && (
-          <div className={`px-3 py-2 rounded-lg text-xs font-semibold border ${
-            csvNotice.type === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-          }`}>
+          <div className={`px-3 py-2 rounded-lg text-xs font-semibold border ${csvNotice.type === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+            }`}>
             {csvNotice.text}
           </div>
         )}
@@ -469,9 +547,8 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
           ) : (
             <div className="space-y-2">
               {dashboard.anomalies.map((a, idx) => (
-                <div key={idx} className={`p-3 rounded-xl border text-xs ${
-                  a.severity === 'critical' ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-amber-50 border-amber-200 text-amber-900'
-                }`}>
+                <div key={idx} className={`p-3 rounded-xl border text-xs ${a.severity === 'critical' ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-amber-50 border-amber-200 text-amber-900'
+                  }`}>
                   {a.message}
                 </div>
               ))}
@@ -590,20 +667,22 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
       </div>
 
       {/* AI PERFORMANCE INSIGHTS (STRICTLY GROUNDED WITH SAMPLE SIZE) */}
-      <div className="bg-white rounded-xl border border-indigo-200 p-4 shadow-2xs space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-xs font-bold text-indigo-950 flex items-center gap-1.5">
-              <Sparkles className="w-4 h-4 text-indigo-600" /> AI Performance Insights (Bắt buộc nêu căn cứ số liệu &amp; cỡ mẫu)
-            </h3>
-            <p className="text-[11px] text-slate-500">Không đủ dữ liệu thật thì từ chối kết luận; không dùng số liệu mô phỏng để phân tích.</p>
-          </div>
-          <button
-            type="button"
-            onClick={handleRunAiInsights}
-            disabled={loadingInsights}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer"
-          >
+      <div className="swatch-sheet">
+        <div className="h-[3.5px] bg-gradient-to-r from-[#5B7CFA] via-[#A78BFA] to-[#34D399]" aria-hidden="true" />
+        <div className="p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="text-xs font-bold text-[#12241F] flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-[#C43E1F]" /> AI Performance Insights (Bắt buộc nêu căn cứ số liệu &amp; cỡ mẫu)
+              </h3>
+              <p className="text-[11px] text-[#4D645C]">Không đủ dữ liệu thật thì từ chối kết luận; không dùng số liệu mô phỏng để phân tích.</p>
+            </div>
+            <button
+              type="button"
+              onClick={handleRunAiInsights}
+              disabled={loadingInsights}
+              className="swatch-btn-forest inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs cursor-pointer"
+            >
             {loadingInsights ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
             Phân tích AI Insights
           </button>
@@ -611,9 +690,8 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
 
         {insights && (
           <div className="space-y-2.5">
-            <div className={`p-3 rounded-xl border text-xs font-semibold ${
-              insights.sufficient_data ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'
-            }`}>
+            <div className={`p-3 rounded-xl border text-xs font-semibold ${insights.sufficient_data ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900' : 'bg-amber-50 border-amber-200 text-amber-900'
+              }`}>
               {insights.message}
             </div>
             {(insights.insights || []).map((ins, idx) => (
@@ -635,6 +713,7 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
             ))}
           </div>
         )}
+        </div>
       </div>
 
       {/* PUBLISHED POSTS METRICS SYNC + ISOLATED SIMULATED DATA */}
@@ -659,7 +738,7 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
               type="button"
               onClick={handleSyncSelectedPost}
               disabled={!posts.length || syncingPostId !== null}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-800 text-white font-semibold disabled:opacity-40 cursor-pointer"
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] hover:from-[#4C6EF5] hover:to-[#3B5BDB] text-white font-semibold disabled:opacity-40 cursor-pointer shadow-xs"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingPostId ? 'animate-spin' : ''}`} />
               Đồng bộ bài viết
@@ -713,7 +792,10 @@ function KpiDashboardTab({ campaigns = [], posts = [] }) {
             </button>
             {showSimulatedSection && (
               <div className="mt-2 p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
-                <div className="text-[11px] text-amber-900 font-semibold">⚠️ {simSummary.note}</div>
+                <div className="text-[11px] text-amber-900 font-semibold flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-[#B45309] shrink-0" />
+                  <span>{simSummary.note}</span>
+                </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-[11px]">
                     <thead className="text-amber-800 uppercase font-mono">
@@ -802,7 +884,7 @@ function MetricsInputTab({ campaigns = [] }) {
   return (
     <div className="space-y-5 max-w-2xl">
       <div className="bg-white rounded-xl border border-slate-200 p-5 space-y-4 shadow-2xs">
-        <div className="text-xs font-mono font-bold text-[#3525CD] uppercase tracking-wider">Nhập số liệu chiến dịch</div>
+        <div className="text-xs font-mono font-bold text-[#14332B] uppercase tracking-wider">Nhập số liệu chiến dịch</div>
 
         <div className="grid grid-cols-2 gap-3">
           <div>
@@ -894,7 +976,7 @@ function MetricsInputTab({ campaigns = [] }) {
           <button
             onClick={handleSave}
             disabled={saving}
-            className="inline-flex items-center gap-2 bg-[#4F46E5] hover:bg-[#4338CA] disabled:opacity-60 text-white px-4 py-2 rounded-xl font-semibold text-xs shadow-sm transition cursor-pointer"
+            className="inline-flex items-center gap-2 bg-[#C43E1F] hover:bg-[#A63318] disabled:opacity-60 text-white px-4 py-2 rounded-xl font-semibold text-xs shadow-sm transition cursor-pointer"
           >
             <Save className="w-3.5 h-3.5" />
             {saving ? 'Đang lưu...' : 'Lưu'}
@@ -957,7 +1039,7 @@ function PartnerTab() {
           rating: p.rating || 4
         })));
       }
-    } catch {}
+    } catch { }
     setNewPartner({ ...EMPTY_PARTNER });
     setShowModal(false);
   };
@@ -980,7 +1062,7 @@ function PartnerTab() {
         <span className="text-xs font-mono text-slate-500">{partners.length} đối tác / KOL / KOC từ CSDL</span>
         <button
           onClick={() => setShowModal(true)}
-          className="inline-flex items-center gap-1.5 bg-[#4F46E5] hover:bg-[#4338CA] text-white px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-xs transition cursor-pointer"
+          className="inline-flex items-center gap-1.5 bg-[#C43E1F] hover:bg-[#A63318] text-white px-3.5 py-1.5 rounded-lg font-semibold text-xs shadow-xs transition cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5" /> Thêm đối tác
         </button>
@@ -1085,7 +1167,7 @@ function PartnerTab() {
             </div>
             <div className="flex justify-end gap-2 pt-3 border-t">
               <button onClick={() => setShowModal(false)} className="px-4 py-2 border border-slate-200 rounded-xl text-slate-600 font-bold text-xs">Hủy</button>
-              <button onClick={handleAdd} className="px-4 py-2 bg-[#4F46E5] text-white rounded-xl font-bold text-xs">Thêm đối tác</button>
+              <button onClick={handleAdd} className="px-4 py-2 bg-[#C43E1F] text-white rounded-xl font-bold text-xs">Thêm đối tác</button>
             </div>
           </div>
         </div>
@@ -1106,26 +1188,29 @@ export default function PerformanceControl({ campaigns = [], posts = [] }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-slate-200/80">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 tracking-tight">Đo lường Hiệu suất &amp; Phân tích Thực chiến</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            100% số liệu trực tiếp từ CSDL &amp; CSV có nguồn — loại trừ dữ liệu mô phỏng khỏi KPI tổng hợp.
-          </p>
-        </div>
+      <div className="swatch-header-banner">
+        <div className="h-[4px] bg-[#0D7A5F]" aria-hidden="true" />
+        <div className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div>
+            <h1 className="text-[22px] font-extrabold text-[#12241F] tracking-tight leading-tight">Đo lường Hiệu suất &amp; Phân tích Thực chiến</h1>
+            <p className="text-xs text-[#4D645C] mt-1">
+              100% số liệu trực tiếp từ CSDL &amp; CSV có nguồn — loại trừ dữ liệu mô phỏng khỏi KPI tổng hợp.
+            </p>
+          </div>
 
-        <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-xl border border-slate-200/60 self-start sm:self-auto">
-          {TABS.map(tab => (
-            <button
-              key={tab.id}
-              onClick={() => setActiveTab(tab.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer select-none ${
-                activeTab === tab.id ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+          <div className="flex flex-wrap items-center gap-1 bg-[#EBF2FF] p-1 rounded-[10px] border border-[#CFE0FF] self-start lg:self-auto">
+            {TABS.map(tab => (
+              <button
+                key={tab.id}
+                onClick={() => setActiveTab(tab.id)}
+                className={`px-3 py-1.5 rounded-[8px] text-xs font-bold transition cursor-pointer select-none ${
+                  activeTab === tab.id ? 'bg-gradient-to-b from-[#5B7CFA] to-[#4361EE] text-white shadow-xs' : 'text-[#334155] hover:text-[#0F172A] hover:bg-white/80'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
